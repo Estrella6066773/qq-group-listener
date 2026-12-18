@@ -9,11 +9,15 @@ import path from "node:path";
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 import { normalizeMatchPolicy } from "./match-policy.js";
 import { normalizeBatchPolicy } from "./triggers.js";
+import { normalizeChancePolicy } from "./chance.js";
+import { normalizeProactive } from "./gates.js";
 import type {
+  ChancePolicy,
   GroupsConfig,
   KeywordsFileData,
   PluginEngineConfig,
   PolicyPack,
+  ProactivePolicy,
   RouteRule,
   RouteRuleKind,
 } from "../types.js";
@@ -27,10 +31,12 @@ type RawPack = {
     mention?: RouteRule;
     summon?: RouteRule;
     keyword?: RouteRule;
+    chance?: ChancePolicy;
     default: RouteRule;
   };
   mute?: PolicyPack["mute"];
   batchDecision?: PolicyPack["batchDecision"];
+  proactive?: ProactivePolicy;
   wakeContext?: PolicyPack["wakeContext"];
 };
 
@@ -123,6 +129,7 @@ function normalizeKeywordRule(raw?: RouteRule): RouteRule | undefined {
   if (raw.keywordsRef) out.keywordsRef = raw.keywordsRef;
   if (raw.onHit) out.onHit = raw.onHit;
   if (raw.recallHitMessage) out.recallHitMessage = true;
+  if (raw.behavior === "execute" || raw.behavior === "decide") out.behavior = raw.behavior;
   if (match) out.match = match;
   return out;
 }
@@ -217,6 +224,9 @@ export function loadPack(rootDir: string, packId: string): PolicyPack | null {
   const batchDecision = normalizeBatchPolicy(raw.batchDecision);
   const keyword = normalizeKeywordRule(raw.route.keyword);
   const summon = normalizeRouteRule(raw.route.summon);
+  const mention = normalizeRouteRule(raw.route.mention);
+  const chance = normalizeChancePolicy(raw.route.chance);
+  const proactive = normalizeProactive(raw.proactive);
 
   return {
     id: raw.id,
@@ -224,13 +234,15 @@ export function loadPack(rootDir: string, packId: string): PolicyPack | null {
     description: raw.description,
     route: {
       order,
-      mention: raw.route.mention,
+      ...(mention ? { mention } : {}),
       ...(summon ? { summon } : {}),
       keyword,
+      ...(chance ? { chance } : {}),
       default: raw.route.default,
     },
     mute: raw.mute,
     batchDecision,
+    ...(proactive ? { proactive } : {}),
     wakeContext: raw.wakeContext,
     keywords,
     categories,

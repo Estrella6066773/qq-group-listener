@@ -1,21 +1,37 @@
 id: silent-buffer
-version: "1.3"
+version: "1.6"
 description: |
-  示例策略包：全部群消息静默入缓冲，不唤醒即时模型；仅由批决策门闩事后唤醒。
+  示例策略包：全部群消息静默入缓冲，不唤醒即时模型。
+  主动开口由检定管道决定：平均约每 50 条或每小时随机判断一次，未中不补。
 
-  【路由】仅 default：wake=false，buffer=true（每条真实 QQ 入站都写入缓冲并吞掉即时派发）。
+  【路由】default。未命中其它规则时只缓冲。
+
+  【主动对话】每条消息约 1/50 的概率检定，另有平均约每小时一次的概率。可能连着两次，也可能很久不中。
+  检定标准是话题是否值得深入讨论。和世界观设计或文字创作有关时必须介入。
 
   【批决策门闩】pollEveryMinutes=1；combine=any，下列任一满足即 ready：
   游标后待处理消息达到 30 条；或距上次决策满 15 分钟。
   ready 后由批决策 agent 按 decision-prompt.md 阅读缓冲并决定是否发言。
 
 route:
-  # 本包仅 default：所有真实 QQ 入站都静默入缓冲，不唤醒即时模型
   order:
     - default
   default:
     wake: false   # 不叫即时模型
     buffer: true  # 写入批决策缓冲
+
+proactive:
+  pipelines:
+    - id: check
+      steps:
+        - type: due
+          every: 50
+          everyMinutes: 60
+        - type: ai
+          question: >
+            判断这个话题是否值得深入讨论。闲聊、表情、复读、打招呼、事务通知，通常不值得介入。
+            如果和世界观设计或文字创作有关（设定、剧情、角色、故事、在写或在改一段文字），必须介入。
+            只有值得深入，或属于必须介入的那一类时，才通过，并选一句最值得接的原话做引用回复。
 
 batchDecision:
   promptFile: decision-prompt.md

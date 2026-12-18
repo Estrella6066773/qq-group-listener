@@ -7,6 +7,7 @@
 import { defineControlUiPlugin } from "openclaw/plugin-sdk/control-ui";
 import { createFeatureClient } from "openclaw/plugin-sdk/feature-contract";
 import { contract } from "./contract.js";
+import { defaultProactivePolicy } from "./policy/gates.js";
 import "./control-ui.css";
 
 type PackView = {
@@ -48,6 +49,12 @@ type PackView = {
     combine?: "any" | "all";
     triggers?: Array<Record<string, unknown>>;
   } | null;
+  proactive: {
+    pipelines: Array<{
+      id: string;
+      steps: Array<Record<string, unknown>>;
+    }>;
+  } | null;
   boundGroups: string[];
 };
 
@@ -73,7 +80,7 @@ export default defineControlUiPlugin({
           <header class="qgl-header">
             <div>
               <h1>QQ冲浪指南</h1>
-              <p class="qgl-sub">小龙虾的 QQ 群科学冲浪指南 · 词表 / 匹配条件 / 批触发器 · 群绑定</p>
+              <p class="qgl-sub">小龙虾的 QQ 群科学冲浪指南 · 词表 / 主动对话门 / 批触发器 · 群绑定</p>
             </div>
             <div class="qgl-actions">
               <button type="button" class="qgl-btn" data-act="refresh">刷新</button>
@@ -165,6 +172,19 @@ export default defineControlUiPlugin({
                   </div>
                 </section>
 
+                <section class="qgl-section" data-section="proactive">
+                  <h3>主动对话</h3>
+                  <p class="qgl-note">每条管道里的门按顺序串联：次数没到，后面的概率门和 AI 门不会跑。多条管道各自计数，同一条消息最多主动说一次。通过之后会尽量引用窗口里的某一句再回复。</p>
+                  <p class="qgl-hint" data-role="proactive-hint"></p>
+                  <div data-role="proactive-list" class="qgl-rule-list"></div>
+                  <div class="qgl-row">
+                    <button type="button" class="qgl-btn qgl-btn--sm qgl-btn--ghost" data-act="add-pipeline">+ 管道</button>
+                    <button type="button" class="qgl-btn qgl-btn--sm qgl-btn--ghost" data-act="add-default-proactive">写入默认两条管道</button>
+                    <button type="button" class="qgl-btn qgl-btn--sm" data-act="save-proactive">保存主动对话</button>
+                    <button type="button" class="qgl-btn qgl-btn--sm qgl-btn--ghost" data-act="clear-proactive">关闭</button>
+                  </div>
+                </section>
+
                 <section class="qgl-section" data-section="bindings">
                   <h3>本包绑定的群</h3>
                   <p class="qgl-note">只有绑定到本包的群 OpenID 才会套用上述路由/禁言/批决策。未绑定的群插件不拦截。OpenID 请用大写。</p>
@@ -211,6 +231,8 @@ export default defineControlUiPlugin({
           muteFields: root.querySelector('[data-role="mute-fields"]') as HTMLElement,
           batchFields: root.querySelector('[data-role="batch-fields"]') as HTMLElement,
           batchTriggers: root.querySelector('[data-role="batch-triggers"]') as HTMLElement,
+          proactiveHint: root.querySelector('[data-role="proactive-hint"]') as HTMLElement,
+          proactiveList: root.querySelector('[data-role="proactive-list"]') as HTMLElement,
           packBindings: root.querySelector('[data-role="pack-bindings"]') as HTMLElement,
           bindGroup: root.querySelector('[data-role="bind-group"]') as HTMLInputElement,
         };
@@ -219,6 +241,7 @@ export default defineControlUiPlugin({
         let currentView: PackView | null = null;
         let draftRules: Array<Record<string, unknown>> = [];
         let draftTriggers: Array<Record<string, unknown>> = [];
+        let draftPipelines: Array<{ id: string; steps: Array<Record<string, unknown>> }> = [];
         let busy = false;
 
         const setStatus = (text: string, kind: "ok" | "err" | "" = "") => {
@@ -400,6 +423,14 @@ export default defineControlUiPlugin({
             renderBatchTriggers();
           }
 
+          draftPipelines = view.proactive?.pipelines
+            ? view.proactive.pipelines.map((pipeline) => ({
+                id: pipeline.id,
+                steps: pipeline.steps.map((step) => ({ ...step })),
+              }))
+            : [];
+          renderProactive();
+
           // bindings
           el.packBindings.innerHTML = "";
           if (view.boundGroups.length === 0) {
@@ -548,6 +579,108 @@ export default defineControlUiPlugin({
               ${field}
             `;
             el.batchTriggers.append(card);
+          });
+        };
+
+        const renderProactive = () => {
+          const pipes = draftPipelines;
+          if (pipes.length === 0) {
+            el.proactiveHint.textContent = "未启用。可写入默认：平均约每 50 条或每小时随机检定一次，未中不补。值得深入才开口；世界观设计或文字创作一定介入。";
+            el.proactiveList.innerHTML = `<p class="qgl-empty">本包无主动对话管道</p>`;
+            return;
+          }
+          el.proactiveHint.textContent = "同一管道里从上到下过门。检定门按平均间隔随机问 AI，未中不补。AI 门的问题写清「什么时候算通过」。";
+          el.proactiveList.innerHTML = "";
+          pipes.forEach((pipeline, pipeIdx) => {
+            const card = document.createElement("div");
+            card.className = "qgl-rule";
+            card.dataset.pipe = String(pipeIdx);
+            const steps = pipeline.steps
+              .map((step, stepIdx) => {
+                const type = String(step.type ?? "count");
+                let field = "";
+                if (type === "chance") {
+                  field = `<label class="qgl-field">命中概率（百分点）
+                    <input data-ps="percent" type="number" value="${Number(step.percent ?? 30)}" />
+                  </label>`;
+                } else if (type === "ai") {
+                  field = `<label class="qgl-field">通过条件
+                    <textarea data-ps="question" rows="3">${escapeHtml(String(step.question ?? ""))}</textarea>
+                  </label>`;
+                } else if (type === "due") {
+                  field = `<label class="qgl-field">平均多少条检定一次（每条概率 1/N）
+                    <input data-ps="every" type="number" value="${Number(step.every ?? 50)}" />
+                  </label>
+                  <label class="qgl-field">平均多少分钟检定一次（每分钟概率 1/N，未中不补）
+                    <input data-ps="everyMinutes" type="number" value="${Number(step.everyMinutes ?? 60)}" />
+                  </label>`;
+                } else {
+                  field = `<label class="qgl-field">每多少条打开下一道门
+                    <input data-ps="every" type="number" value="${Number(step.every ?? 50)}" />
+                  </label>`;
+                }
+                const label = type === "chance" ? "概率门" : type === "ai" ? "AI 决策门" : type === "due" ? "检定门" : "次数门";
+                return `
+                  <div class="qgl-rule" data-step="${stepIdx}">
+                    <div class="qgl-rule__head">
+                      <strong>${label}</strong>
+                      <button type="button" class="qgl-btn qgl-btn--sm qgl-btn--ghost" data-act="step-del" data-pipe="${pipeIdx}" data-idx="${stepIdx}">删除这道门</button>
+                    </div>
+                    ${field}
+                  </div>`;
+              })
+              .join("");
+            card.innerHTML = `
+              <div class="qgl-rule__head">
+                <label class="qgl-field">管道名称
+                  <input data-pf="id" value="${escapeHtml(pipeline.id)}" />
+                </label>
+                <button type="button" class="qgl-btn qgl-btn--sm qgl-btn--ghost" data-act="pipeline-del" data-pipe="${pipeIdx}">删除管道</button>
+              </div>
+              ${steps || `<p class="qgl-empty">还没有门</p>`}
+              <div class="qgl-row">
+                <button type="button" class="qgl-btn qgl-btn--sm qgl-btn--ghost" data-act="add-step-count" data-pipe="${pipeIdx}">+ 次数门</button>
+                <button type="button" class="qgl-btn qgl-btn--sm qgl-btn--ghost" data-act="add-step-due" data-pipe="${pipeIdx}">+ 检定门</button>
+                <button type="button" class="qgl-btn qgl-btn--sm qgl-btn--ghost" data-act="add-step-chance" data-pipe="${pipeIdx}">+ 概率门</button>
+                <button type="button" class="qgl-btn qgl-btn--sm qgl-btn--ghost" data-act="add-step-ai" data-pipe="${pipeIdx}">+ AI 决策门</button>
+              </div>
+            `;
+            el.proactiveList.append(card);
+          });
+        };
+
+        const syncDraftPipelinesFromDom = () => {
+          const cards = [...el.proactiveList.querySelectorAll(":scope > .qgl-rule")];
+          draftPipelines = cards.map((card) => {
+            const id = (card.querySelector('[data-pf="id"]') as HTMLInputElement | null)?.value.trim() ?? "";
+            const steps = [...card.querySelectorAll(":scope > .qgl-rule")].map((stepCard) => {
+              const head = stepCard.querySelector("strong")?.textContent ?? "";
+              if (head.includes("概率")) {
+                const percent = Number(
+                  (stepCard.querySelector('[data-ps="percent"]') as HTMLInputElement | null)?.value ?? 0,
+                );
+                return { type: "chance", percent };
+              }
+              if (head.includes("检定")) {
+                const every = Number(
+                  (stepCard.querySelector('[data-ps="every"]') as HTMLInputElement | null)?.value ?? 50,
+                );
+                const everyMinutes = Number(
+                  (stepCard.querySelector('[data-ps="everyMinutes"]') as HTMLInputElement | null)?.value ?? 60,
+                );
+                return { type: "due", every, everyMinutes };
+              }
+              if (head.includes("AI")) {
+                const question =
+                  (stepCard.querySelector('[data-ps="question"]') as HTMLTextAreaElement | null)?.value ?? "";
+                return { type: "ai", question };
+              }
+              const every = Number(
+                (stepCard.querySelector('[data-ps="every"]') as HTMLInputElement | null)?.value ?? 50,
+              );
+              return { type: "count", every };
+            });
+            return { id, steps };
           });
         };
 
@@ -821,6 +954,48 @@ export default defineControlUiPlugin({
                   },
                 });
                 setStatus("批决策已保存", "ok");
+              } else if (act === "add-pipeline") {
+                syncDraftPipelinesFromDom();
+                draftPipelines.push({
+                  id: `pipe-${draftPipelines.length + 1}`,
+                  steps: [{ type: "count", every: 50 }],
+                });
+                renderProactive();
+              } else if (act === "add-default-proactive") {
+                draftPipelines = defaultProactivePolicy().pipelines.map((pipeline) => ({
+                  id: pipeline.id,
+                  steps: pipeline.steps.map((step) => ({ ...step })),
+                }));
+                renderProactive();
+                setStatus("已填入默认管道，点保存后才会写入", "ok");
+              } else if (act === "pipeline-del") {
+                syncDraftPipelinesFromDom();
+                draftPipelines.splice(Number(btn.dataset.pipe), 1);
+                renderProactive();
+              } else if (act === "add-step-count" || act === "add-step-due" || act === "add-step-chance" || act === "add-step-ai") {
+                syncDraftPipelinesFromDom();
+                const pipeline = draftPipelines[Number(btn.dataset.pipe)];
+                if (!pipeline) return;
+                if (act === "add-step-count") pipeline.steps.push({ type: "count", every: 50 });
+                else if (act === "add-step-due") pipeline.steps.push({ type: "due", every: 50, everyMinutes: 60 });
+                else if (act === "add-step-chance") pipeline.steps.push({ type: "chance", percent: 30 });
+                else pipeline.steps.push({ type: "ai", question: "" });
+                renderProactive();
+              } else if (act === "step-del") {
+                syncDraftPipelinesFromDom();
+                const pipeline = draftPipelines[Number(btn.dataset.pipe)];
+                pipeline?.steps.splice(Number(btn.dataset.idx), 1);
+                renderProactive();
+              } else if (act === "save-proactive") {
+                syncDraftPipelinesFromDom();
+                await applyEdit({
+                  op: "set_proactive",
+                  proactive: { pipelines: draftPipelines },
+                });
+                setStatus("主动对话已保存", "ok");
+              } else if (act === "clear-proactive") {
+                await applyEdit({ op: "set_proactive", proactive: null });
+                setStatus("已关闭主动对话", "ok");
               } else if (act === "bind") {
                 if (!selectedPackId) return;
                 const groupOpenId = el.bindGroup.value.trim().toUpperCase();

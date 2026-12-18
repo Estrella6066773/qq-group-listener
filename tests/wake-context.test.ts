@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { formatWakeContext, pickRecentRecords } from "../src/wake-context.js";
+import { formatWakeContext, pickRecentRecords, redactHeavyText } from "../src/wake-context.js";
 import type { BufferRecord } from "../src/types.js";
 
 function msg(partial: Partial<BufferRecord> & { text: string }): BufferRecord {
@@ -31,6 +31,26 @@ describe("wake-context", () => {
     expect(text).toContain("不限制你回复的话题或内容范围");
     expect(text).toContain("你好");
     expect(text).toContain("在吗");
+  });
+
+  it("replaces images, files, and links with markers", () => {
+    const raw = [
+      "[消息内容] 王国在北方",
+      "[附件1] 类型:图片 文件名:a.jpg URL:https://multimedia.nt.qq.com.cn/download?fileid=abc",
+      "    [附件1] 类型:视频 文件名:clip.mp4 大小:44.4MB",
+      "看看 https://example.com/story",
+      '<attachmentType="image/jpeg",attachmentIndex=0>',
+      "magnet:?xt=urn:btih:ABCD",
+    ].join("\n");
+    const text = redactHeavyText(raw);
+    expect(text).toContain("王国在北方");
+    expect(text).not.toContain("https://");
+    expect(text).not.toContain("magnet:");
+    expect(text).not.toContain("fileid");
+    expect(text).not.toContain("clip.mp4");
+    expect(text).toContain("[图片]");
+    expect(text).toContain("[视频]");
+    expect(text).toContain("[链接]");
   });
 
   it("returns null when disabled or empty", () => {

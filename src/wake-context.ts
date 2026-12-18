@@ -8,14 +8,34 @@ import type { BufferRecord } from "./types.js";
 
 export type WakeContextOptions = {
   enabled?: boolean;
-  /** 最多注入多少条缓冲记录（含系统 mute/recall 事件）。默认 40。 */
+  /** 最多注入多少条缓冲记录（含系统 mute/recall 事件）。默认 100。 */
   maxMessages?: number;
-  /** 注入文本总字符上限。默认 12000。 */
+  /** 注入文本总字符上限。默认 200000。 */
   maxChars?: number;
 };
 
-const DEFAULT_MAX_MESSAGES = 40;
-const DEFAULT_MAX_CHARS = 12_000;
+/** 回复时读取的聊天记录条数上限。 */
+export const CONTEXT_MESSAGE_CAP = 100;
+const DEFAULT_MAX_MESSAGES = CONTEXT_MESSAGE_CAP;
+const DEFAULT_MAX_CHARS = 200_000;
+
+const ATTACHMENT_LINE = /^(?:[ \t]*)(?:\[附件\d+\]|\[卡片消息\]).*$/gm;
+const INLINE_ATTACHMENT = /<attachment\b[^>]*>/gi;
+const URL_TEXT = /\b(?:https?:\/\/|magnet:\?)[^\s)>\]]+/gi;
+
+function heavyMarker(text: string): string {
+  if (/图片|image/i.test(text)) return "[图片]";
+  if (/视频|video/i.test(text)) return "[视频]";
+  if (/卡片|链接|http/i.test(text)) return "[链接]";
+  return "[文件]";
+}
+
+/** 决策阶段不看图片、文件和链接，只留标记，避免把地址和附件正文交给判断。 */
+export function redactHeavyText(text: string): string {
+  const withoutLines = text.replace(ATTACHMENT_LINE, (line) => heavyMarker(line));
+  const withoutTags = withoutLines.replace(INLINE_ATTACHMENT, (tag) => heavyMarker(tag));
+  return withoutTags.replace(URL_TEXT, "[链接]");
+}
 
 export function pickRecentRecords(
   records: BufferRecord[],

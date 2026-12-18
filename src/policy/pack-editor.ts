@@ -17,12 +17,14 @@ import {
 } from "./load.js";
 import { normalizeMatchPolicy } from "./match-policy.js";
 import { normalizeBatchPolicy } from "./triggers.js";
+import { normalizeProactive } from "./gates.js";
 import type {
   BatchDecisionPolicy,
   MatchPolicy,
   MutePolicy,
   PackEdit,
   PackView,
+  ProactivePolicy,
   RouteRule,
   RouteRuleKind,
 } from "../types.js";
@@ -63,6 +65,7 @@ export function getPackView(registry: PackRegistry, packId: string): PackView {
     route: pack.route,
     mute: pack.mute ?? null,
     batchDecision: pack.batchDecision ?? null,
+    proactive: pack.proactive ?? null,
     boundGroups: boundGroupsFor(registry, packId),
     yamlText: readPackYamlText(registry.root, packId),
   });
@@ -242,6 +245,14 @@ export function applyPackEdit(registry: PackRegistry, packId: string, edit: Pack
         } else {
           raw.batchDecision = normalizeBatchPolicy(edit.batchDecision as BatchDecisionPolicy);
         }
+      });
+      break;
+    }
+    case "set_proactive": {
+      writePackMutate(registry, packId, (raw) => {
+        const proactive = normalizeProactive(edit.proactive as ProactivePolicy | null);
+        if (!proactive) delete raw.proactive;
+        else raw.proactive = proactive;
       });
       break;
     }

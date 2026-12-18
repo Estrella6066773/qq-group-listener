@@ -5,6 +5,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
+import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { PackRegistry, loadPluginConfig, writePackYaml } from "./policy/load.js";
 import { applyPackEdit, getPackView, toFeatureJson, unbindGroup } from "./policy/pack-editor.js";
@@ -12,8 +13,12 @@ import { BufferStore } from "./store/buffer.js";
 import { BatchGate } from "./store/batch-gate.js";
 import { MuteAction } from "./actions/mute.js";
 import { RecallAction } from "./actions/recall.js";
+import type { DecisionRequest } from "./decision.js";
+import { extractModelText } from "./proactive-reply.js";
+import { ReplyAction } from "./actions/reply.js";
 import { Intake, groupIdFromSessionKey, resolveDataPaths } from "./intake.js";
-import { formatWakeContext } from "./wake-context.js";
+import { presentImagesForRead, shrinkOversizedLocalImages } from "./image-fit.js";
+import { CONTEXT_MESSAGE_CAP, formatWakeContext } from "./wake-context.js";
 import { createPolicyToolHandlers } from "./tools/policy-tool.js";
 import type { PackEdit } from "./types.js";
 
@@ -34,6 +39,15 @@ export type ListenerApi = {
   runtime?: {
     agent?: {
       resolveAgentWorkspaceDir?: (...args: never[]) => string;
+      /** 单独开一轮模型。决策回合用它，不把群消息直接放进即时会话。 */
+      runEmbeddedAgent?: (params: {
+        sessionId: string;
+        runId: string;
+        prompt: string;
+        agentId?: string;
+        workspaceDir?: string;
+        timeoutMs?: number;
+      }) => Promise<unknown>;
     };
   };
   logger?: {
@@ -45,7 +59,7 @@ export type ListenerApi = {
   on: (
     event: string,
     handler: (event: unknown, ctx: unknown) => unknown,
-    opts?: { priority?: number },
+    opts?: { priority?: number; timeoutMs?: number },
   ) => void;
   registerTool: (tool: unknown, opts?: { name?: string; optional?: boolean }) => void;
 };
@@ -75,12 +89,15 @@ export function bootListenerRuntime(api: ListenerApi): ListenerRuntime {
     ? path.resolve(api.pluginConfig.rootDir)
     : defaultRootDir();
 
+  /** 嵌入式模型轮次必须带 agent 作用域：OpenClaw 2026.9.7+ 的 SQLite 会话作用域解析要求 agent id。 */
+  const agentId = "main";
+
   let workspaceDir = process.cwd();
   try {
     const resolveDir = api.runtime?.agent?.resolveAgentWorkspaceDir as
       | ((cfg: unknown, agentId: string) => string)
       | undefined;
-    workspaceDir = resolveDir?.(api.config, "main") || workspaceDir;
+    workspaceDir = resolveDir?.(api.config, agentId) || workspaceDir;
   } catch {
     /* keep cwd */
   }
@@ -112,6 +129,44 @@ export function bootListenerRuntime(api: ListenerApi): ListenerRuntime {
     dryRun,
   );
   const recall = new RecallAction(mute, api.logger, dryRun);
+  const reply = new ReplyAction(mute, api.logger, dryRun);
+
+  const decide = async (request: DecisionRequest) => {
+    const run = api.runtime?.agent?.runEmbeddedAgent;
+    if (!run) {
+      api.logger?.warn?.(
+        `qq-group-listener: 决策回合未启动，当前运行时没有嵌入式模型接口 group=${request.groupOpenId}`,
+      );
+      return;
+    }
+    await run({
+      sessionId: `qq-group-listener:decide:${request.groupOpenId}`,
+      runId: randomUUID(),
+      agentId,
+      workspaceDir,
+      prompt: request.prompt,
+      timeoutMs: 120_000,
+    });
+  };
+
+  const ask = async (request: DecisionRequest): Promise<string> => {
+    const run = api.runtime?.agent?.runEmbeddedAgent;
+    if (!run) {
+      api.logger?.warn?.(
+        `qq-group-listener: 主动对话未启动，当前运行时没有嵌入式模型接口 group=${request.groupOpenId}`,
+      );
+      return "";
+    }
+    const result = await run({
+      sessionId: `qq-group-listener:proactive:${request.groupOpenId}`,
+      runId: randomUUID(),
+      agentId,
+      workspaceDir,
+      prompt: request.prompt,
+      timeoutMs: 120_000,
+    });
+    return extractModelText(result);
+  };
 
   const intake = new Intake(
     registry,
@@ -121,7 +176,25 @@ export function bootListenerRuntime(api: ListenerApi): ListenerRuntime {
     api.logger,
     qqbot?.appId,
     recall,
+    decide,
+    ask,
+    reply,
   );
+
+  const sweepKey = Symbol.for("qq-group-listener.proactiveSweep");
+  const sweepHost = globalThis as typeof globalThis & { [key: symbol]: ReturnType<typeof setInterval> | undefined };
+  if (sweepHost[sweepKey]) clearInterval(sweepHost[sweepKey]);
+  const sweep = setInterval(() => {
+    try {
+      intake.sweepProactive(Date.now());
+    } catch (err) {
+      api.logger?.error?.(
+        `qq-group-listener: proactive sweep failed: ${err instanceof Error ? err.message : err}`,
+      );
+    }
+  }, 60_000);
+  sweep.unref?.();
+  sweepHost[sweepKey] = sweep;
 
   api.on(
     "before_dispatch",
@@ -141,11 +214,19 @@ export function bootListenerRuntime(api: ListenerApi): ListenerRuntime {
   // 泄流闸放行后：把静默期缓冲聊天注入 prompt（原生会话里没有这些被吞掉的消息）
   api.on(
     "before_prompt_build",
-    (event, ctx) => {
+    async (event, ctx) => {
       try {
+        const bag = event as { prompt?: unknown; currentUserMessage?: unknown; sessionKey?: string };
+        const currentText = [bag.prompt, bag.currentUserMessage].filter((part) => typeof part === "string").join("\n");
+        if (currentText) {
+          const shrunk = await shrinkOversizedLocalImages(currentText);
+          if (shrunk > 0) {
+            api.logger?.info?.(`qq-group-listener: resized ${shrunk} image(s) to <=1MB before reply`);
+          }
+        }
+
         const sessionKey =
-          (ctx as { sessionKey?: string })?.sessionKey ??
-          (event as { sessionKey?: string })?.sessionKey;
+          (ctx as { sessionKey?: string })?.sessionKey ?? bag.sessionKey;
         const groupOpenId = groupIdFromSessionKey(sessionKey);
         if (!groupOpenId) return undefined;
 
@@ -155,15 +236,16 @@ export function bootListenerRuntime(api: ListenerApi): ListenerRuntime {
         const opts = pack.wakeContext ?? {};
         if (opts.enabled === false) return undefined;
 
-        const max = opts.maxMessages ?? 40;
+        const max = opts.maxMessages ?? CONTEXT_MESSAGE_CAP;
         const recent = buffer.readRecent(groupOpenId, max);
         const text = formatWakeContext(recent, opts);
         if (!text) return undefined;
+        const fitted = await presentImagesForRead(text, path.join(stateDir, "image-cache"));
 
         api.logger?.debug?.(
           `qq-group-listener: wake-context group=${groupOpenId} lines=${recent.length}`,
         );
-        return { prependContext: text };
+        return { prependContext: fitted };
       } catch (err) {
         api.logger?.error?.(
           `qq-group-listener: wake-context error: ${err instanceof Error ? err.message : err}`,
@@ -171,7 +253,7 @@ export function bootListenerRuntime(api: ListenerApi): ListenerRuntime {
         return undefined;
       }
     },
-    { priority: 80 },
+    { priority: 80, timeoutMs: 60_000 },
   );
 
   const policyTool = createPolicyToolHandlers({

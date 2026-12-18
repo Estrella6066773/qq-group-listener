@@ -30,6 +30,7 @@ const PackViewOutput = Type.Object(
     route: Type.Unknown(),
     mute: Type.Union([Type.Unknown(), Type.Null()]),
     batchDecision: Type.Union([Type.Unknown(), Type.Null()]),
+    proactive: Type.Union([Type.Unknown(), Type.Null()]),
     boundGroups: Type.Array(Type.String()),
     yamlText: Type.String({ maxLength: 200000 }),
   },

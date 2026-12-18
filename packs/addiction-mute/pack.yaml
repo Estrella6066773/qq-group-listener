@@ -1,20 +1,24 @@
 id: addiction-mute
-version: "1.5"
+version: "1.11"
 description: |
   成瘾品关键词策略包：插件在入站时自动处理，即时模型与批决策模型各走各的路径。
 
   【路由顺序】mention → summon → keyword → default（短路：命中即停）。
+  mention 是执行：直接把本条交给即时模型回复。
+  summon 是喊名字：不直接回复，先做一次「要不要回」的判断。
+  keyword 是执行：直接撤回并按阈值禁言，不先问模型。
+  未命中则落到 default，只缓冲。主动开口不走这条短路，而走下方 proactive 管道。
 
   【@ / 提及】命中 mention 时即时唤醒模型（wake=true）；本条也写入缓冲（buffer=true），
   便于后续唤醒时拼出完整聊天记录。仅处理 QQ 频道真实入站（channel=qqbot）。
 
-  【喊名字】正文出现「艾丽卡」等称呼时，无需 @ 也唤醒即时模型（wake=true），并记账入缓冲；
-  不计数、不禁言、不撤回。称呼词表见 route.summon.match。
+  【喊名字】正文出现「艾丽卡」等称呼、但没有 @ 时，不直接回复。插件先判断要不要回：
+  只是随口提到就不回；对方在跟你说话、话题值得深入，或和世界观设计、文字创作有关，才回。
+  不禁言、不撤回。称呼词表见 route.summon.match。「超天酱」已不再使用。
 
   【关键词】命中词表时：不唤醒即时模型（wake=false）；原消息写入缓冲；
   对发送者做滑动窗口计数（onHit=countAndMaybeMute）；并立即撤回该条消息（recallHitMessage=true）。
-  匹配规则：combine=any，按分类 betel/tobacco/cannabis/classic_drugs/novel_psychoactive/prescription_abuse 任一命中；
-  全局与规则级均排除 alcohol。词表见 keywords.yaml。
+  匹配规则：combine=any，只命中槟榔、大果。词表见 keywords.yaml。
 
   【泄流闸】插件只控制「何时」唤醒；唤醒时通过 before_prompt_build 注入近期缓冲聊天记录，
   不限制 agent 回复的话题范围。禁言/撤回是旁路动作，不是内容审查。
@@ -27,7 +31,14 @@ description: |
   禁言由插件直接调用平台接口（不经过即时模型）；成功后追加 kind=mute_event 系统记录到缓冲，供批决策事后阅读。
   配置 dryRun=true 时只记日志与缓冲，不真正禁言/撤回。
 
-  【默认闲聊】未命中 mention/keyword 时：不唤醒，写入缓冲。
+  【主动对话】一条检定管道。每条消息约 1/50 的概率做一次检定，另有平均约每小时一次的概率。
+  可能连着检定两次，也可能一百条过去还没检定。未中不补。
+  检定问的是：这个话题是否值得深入讨论。不值得就保持沉默。
+  若和世界观设计或文字创作有关，必须介入，并尽量引用窗口里的某一句。
+  检定和喊名字的判断只看文字，图片、文件和链接先不读。判断或回复认为必须看时，才补读原文。
+  补读和正式回复读到的图片会先缩小分辨率，每张不超过 1MB。
+  真正回复时读取缓冲里先前的全部消息，最多一百条。
+  本条若已经在即时回复（@）或正在判断喊名字，只把次数记上，不开口。
 
   【批决策门闩】cron 建议每 1 分钟轮询；combine=any，下列任一满足即 ready：
   距上次决策满 10 分钟；游标后待处理消息达到 20 条；有待处理且空闲满 5 分钟。
@@ -36,8 +47,8 @@ description: |
 
 wakeContext:
   enabled: true
-  maxMessages: 40
-  maxChars: 12000
+  maxMessages: 100
+  maxChars: 200000
 
 route:
   # 短路求值：按 order 依次尝试，命中即停止。仅 channel=qqbot 的真实入站会走本路由。
@@ -47,13 +58,16 @@ route:
     - keyword   # 关键词匹配（见下方 match / keywords.yaml）
     - default   # 其余闲聊
   mention:
+    # behavior=execute：直接回复，不再先问一轮「要不要说」。
     # wake=true：本条立即交给即时模型；buffer=true：同时记账，供下次唤醒拼上下文
+    behavior: execute
     wake: true
     buffer: true
   summon:
-    # 喊名字即唤醒（无需 @）：命中正文即交给即时模型，不计数、不禁言。
-    # 称呼词表在此维护；match 为空则本条不生效。
-    wake: true
+    # 喊名字不直接回复：wake=false，插件另做一次「要不要回」的判断。
+    # 称呼词表在此维护；match 为空则本条不生效。「超天酱」已废弃。
+    behavior: execute
+    wake: false
     buffer: true
     match:
       combine: any
@@ -63,12 +77,13 @@ route:
             - 艾丽卡
             - 艾莉卡
             - 爱丽卡
-            - 超天酱
           within: any
   keyword:
-    # wake=false：不叫即时模型；buffer=true：原消息入缓冲供批决策阅读
+    # behavior=execute：直接撤回/计数禁言，不先叫模型决定。
+    # wake=false：不把本条交给即时模型；buffer=true：原消息入缓冲供事后阅读
     # onHit=countAndMaybeMute：命中后按 mute 策略计数，达阈由插件自动禁言
     # recallHitMessage=true：命中后立即撤回该条（须管理员，通常 <2 分钟）
+    behavior: execute
     wake: false
     buffer: true
     keywordsRef: keywords.yaml
@@ -81,13 +96,6 @@ route:
         - type: category
           categories:
             - betel
-            - tobacco
-            - cannabis
-            - classic_drugs
-            - novel_psychoactive
-            - prescription_abuse
-          exclude:
-            - alcohol
           within: any
   default:
     # 未命中 @ 与关键词：静默入缓冲，不唤醒即时模型
@@ -114,3 +122,28 @@ batchDecision:
       threshold: 20
     - type: idle
       idleMinutes: 5
+
+proactive:
+  pipelines:
+    - id: check
+      steps:
+        - type: due
+          every: 50
+          everyMinutes: 60
+        - type: ai
+          question: >
+            只按窗口里的消息判断，窗口外的旧话题不要接。窗口里最新的一条如果已经超过一小时，
+            或者窗口是空的，就不要开口。闲聊、表情、复读、打招呼、事务通知，通常不值得深入讨论。
+            如果和世界观设计或文字创作有关（设定、剧情、角色、故事、在写或在改一段文字），
+            而且消息是最近发生的，就介入，并选一句最值得接的原话做引用回复。
+
+    - id: followup
+      steps:
+        - type: count
+          every: 5
+        - type: ai
+          question: >
+            只看最近五分钟。五分钟内已经来了五条新消息，而且刚跟你聊过一轮：
+            如果这条新消息和刚才那场对话是同一个话题（同一个作品、同一个问题、同一段设定、同一件事），
+            而且你能补上一句有用的话，就回复，并引用那句原话。
+            如果话题无关，或者那场对话已经过去超过五分钟，就不开口。

@@ -30,9 +30,11 @@
 ```yaml
 wakeContext:
   enabled: true
-  maxMessages: 40
-  maxChars: 12000
+  maxMessages: 100
+  maxChars: 200000
 ```
+
+即时回复读缓冲里先前的全部消息，上限一百条，图片、文件和链接一并在内。检定和喊名字的判断只看文字，这两类内容先换成标记；判断或随后的回复认为必须看时，才把对应消息的原文补进下一轮。
 
 ## 热重载
 
@@ -52,11 +54,54 @@ wakeContext:
 
 ## 路由语义
 
-- `mention`：被 @ / 被回复机器人 → 通常 `wake: true`。
-- `keyword`：按 `route.keyword.match` 可组合规则命中 → 可 `wake` + `countAndMaybeMute`。
-- `default`：未命中上述规则 → 通常 `wake: false, buffer: true`。
+每条命中的规则带一个行为：
 
-同条消息内多词命中只记 **1** 次 HitWindow。
+| behavior | 做什么 |
+|---|---|
+| `execute` | 直接回复（`wake: true`）或直接做侧效（禁言、撤回）。不再问模型该不该做。 |
+| `decide` | 不把本条交给即时会话。插件另开一轮嵌入式模型，只让它决定要不要回复或执行。 |
+| （不写，且不唤醒、无侧效） | 只缓冲。 |
+
+未写 `behavior` 时：`wake: true` 或带侧效视为执行。
+
+- `mention`：通常 `behavior: execute` 且 `wake: true`，直接回复。
+- `summon`：喊名字。`wake: false`，不进即时会话，由插件先判断要不要回。
+- `keyword`：可 `behavior: execute` + `wake: false` + `countAndMaybeMute`。
+- `chance`：闲聊概率路由。未命中不短路，继续后面的规则。
+- `default`：通常只缓冲。
+
+### 概率路由（`route.chance`）
+
+只对已经落到这条规则的消息计数。命中率 = 时间台阶 + 消息台阶，封顶 `capPercent`。
+
+- 距上次命中（从未命中则从第一次走到这里起算）短于 `minIntervalMinutes`：不掷骰子。
+- 每 `stepMinutes` 分钟 +`stepPercent` 个百分点。
+- 每 `messageStep` 条落到本规则的消息 +`messageStepPercent` 个百分点。
+- 每 `rollEveryMessages` 条，或距上次掷骰子满 `rollEveryMinutes` 分钟，才掷一次。不是每条消息都掷。
+- 未命中不重置累计，所以概率会继续升高。命中后清零，并开始最短间隔。
+- 默认 `behavior: decide`。状态在数据目录的 `<群>.chance.json`。
+- 同条消息内多词命中只记 **1** 次 HitWindow。
+
+`route.chance` 仍可用，但当前示例包不再挂它。主动开口改走下面的门管道。
+
+### 主动对话门（`proactive.pipelines`）
+
+每条管道是一组**按顺序串联**的门。前面的门不过，后面的门不跑，因此 AI 门不会每条消息都叫模型。多条管道各自计次；同一条消息最多主动说一次。先开口的管道占用这一条，另一条若也到了概率门或 AI 门，就停在那一步，下一条再继续。
+
+| 门 | 作用 |
+|---|---|
+| `count` | 次数门。累计 `every` 条才打开下一道门，然后重新计数 |
+| `due` | 检定门。每条消息有 `1/every` 的概率放行；另有每分钟 `1/everyMinutes` 的概率（窗口里已有消息时）。未中就继续等，没有到点必中的兜底 |
+| `chance` | 概率门。固定百分点，掷一次。未中则整条管道回到起点 |
+| `ai` | AI 决策门。把当前窗口交给模型，按 `question` 判断过不过 |
+
+本条若已经在即时回复、正在判断喊名字，或单独决策，次数照计，但概率门、AI 门和开口会推迟到下一条安静消息。没有新消息时，每分钟按小时概率再掷一次；连着未中也不会补一次。
+
+通过之后插件单独叫一次模型，让它从窗口里**选一句**回复。这次判断最多看一百条，其中的图片、文件和链接换成标记。模型可以在 JSON 的 `readMessageIds` 里点名要看的消息，插件再用原文问一轮，写出最终回复；这一轮还可以再点名一次。选中的消息若仍在约 4.5 分钟内，发送时带上它的 `msg_id`，作为对那一句的回复。入站若还带 `msgIdx` / `message_scene.ext` 里的 `REFIDX_…`，会记到缓冲的 `quoteId`，并写入 `message_reference` 做引用气泡。回复或引用被拒时，退回一条不带关联的主动消息。
+
+示例（两个包的默认配置）是一条 `check` 管道：平均约每 50 条、或平均约每小时，随机做一次检定，可能连着两次，也可能很久不中。检定标准是话题是否值得深入讨论；和世界观设计或文字创作有关则必须介入。
+
+状态在数据目录的 `<群>.proactive.json`。AI 门在途超过 3 分钟仍无结果时，下一条消息可以重问。
 
 ### 匹配语法（`route.keyword.match`）
 
@@ -135,6 +180,7 @@ cron **高频轮询**门闩（建议 `pollEveryMinutes: 1`），只有 `ready=tr
 | 匹配条件 | `combine` + category/terms/regex 规则增删排序 |
 | 路由与禁言 | wake/buffer/onHit、recallHitMessage、mute 阈值 |
 | 批决策 | combine / 触发器卡片增删 |
+| 主动对话 | 管道与次数门 / 概率门 / AI 决策门的增删 |
 | 群绑定 | 绑定 OpenID、解绑（左侧总览与本包列表均支持） |
 
 磁盘仍落 `pack.yaml` / `keywords.yaml` / `groups.yaml`；工具侧仍可 `write_pack` 写整份 YAML。

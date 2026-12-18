@@ -23,9 +23,8 @@ describe("PolicyRouter + addiction-mute pack", () => {
   const pack = loadPack(root, "addiction-mute");
   if (!pack) throw new Error("pack missing");
 
-  it("loads keywords from yaml", () => {
-    expect(pack.keywords.length).toBeGreaterThan(20);
-    expect(pack.keywords.some((k) => k.includes("槟榔") || k.includes("檳榔"))).toBe(true);
+  it("loads only 槟榔 and 大果", () => {
+    expect(pack.keywords).toEqual(["槟榔", "大果"]);
   });
 
   it("wakes on mention without keyword", () => {
@@ -41,6 +40,11 @@ describe("PolicyRouter + addiction-mute pack", () => {
     expect(d.wake).toBe(false);
     expect(d.buffer).toBe(true);
     expect(d.actions[0]?.type).toBe("countAndMaybeMute");
+  });
+
+  it("does not mute former drug or tobacco words", () => {
+    const d = evaluate(msg({ text: "谁有香烟和大麻" }), pack);
+    expect(d.matchedRule).toBe("default");
   });
 
   it("buffers and swallows default chatter", () => {

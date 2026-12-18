@@ -17,7 +17,14 @@ export type InboundMessage = {
   raw?: unknown;
 };
 
-export type RouteRuleKind = "mention" | "summon" | "keyword" | "default";
+export type RouteRuleKind = "mention" | "summon" | "keyword" | "chance" | "default";
+
+/**
+ * 命中一条路由之后做什么。
+ * execute：直接回复或直接做侧效，不再问模型该不该做。
+ * decide：单独叫醒一次模型，只让它决定要不要回复或执行。
+ */
+export type RouteBehavior = "execute" | "decide";
 
 /** 多条匹配规则如何合并。 */
 export type MatchCombine = "any" | "all";
@@ -64,6 +71,11 @@ export type KeywordsFileData = {
 export type RouteRule = {
   wake: boolean;
   buffer: boolean;
+  /**
+   * 缺省时：wake=true 视为 execute（直接回复）；
+   * 只有侧效、不唤醒时也视为 execute；两者都没有则只缓冲。
+   */
+  behavior?: RouteBehavior;
   keywordsRef?: string;
   onHit?: "countAndMaybeMute" | "none";
   /**
@@ -104,6 +116,81 @@ export type BatchTrigger =
       idleMinutes: number;
     };
 
+/**
+ * 概率路由：越久没触发、积累的消息越多，命中率越高。
+ * 未到最短间隔不掷骰子。掷骰子有自己的节流，不是每条消息都掷。
+ * 命中后按 behavior 走执行或决策；未命中则继续后面的路由。
+ */
+export type ChancePolicy = {
+  /** 默认 decide：命中后单独叫模型决定要不要开口，而不是直接回复。 */
+  behavior?: RouteBehavior;
+  /** 默认 true。 */
+  buffer?: boolean;
+  /** 距上次命中（或首次见到闲聊）短于此时长则不掷骰子。默认 30。 */
+  minIntervalMinutes?: number;
+  /** 每过这么多分钟，命中率增加 stepPercent。默认 10。 */
+  stepMinutes?: number;
+  /** 每个时间台阶增加的百分点。默认 5。 */
+  stepPercent?: number;
+  /** 每积累这么多条落到本规则的消息，命中率再加 messageStepPercent。默认 30。 */
+  messageStep?: number;
+  /** 每个消息台阶增加的百分点。默认 5。 */
+  messageStepPercent?: number;
+  /** 命中率上限（百分点）。默认 25。 */
+  capPercent?: number;
+  /** 至少积累这么多条才允许再掷一次。默认 10。与 rollEveryMinutes 满足其一即可。 */
+  rollEveryMessages?: number;
+  /** 距上次掷骰子超过这么多分钟，下一条消息可以再掷。默认 10。 */
+  rollEveryMinutes?: number;
+};
+
+/** 概率路由的持久状态，按群一份。 */
+export type ChanceState = {
+  /** 第一次走到概率路由的时间。从未命中时，最短间隔从这里起算。 */
+  startedAtMs: number;
+  /** 上次命中并触发执行或决策的时间。0 表示还没有命中过。 */
+  lastTriggerAtMs: number;
+  /** 上次真正掷骰子的时间。0 表示还没掷过。 */
+  lastRollAtMs: number;
+  messagesSinceRoll: number;
+  messagesSinceTrigger: number;
+};
+
+/**
+ * 主动对话的一道门。管道里按书写顺序串联：前面不过，后面不跑。
+ * count：次数门。due：按平均间隔随机检定，没有到点必中的兜底。chance：固定概率门。ai：把这一窗口交给模型判断。
+ */
+export type GateStep =
+  | { type: "count"; every: number }
+  | { type: "due"; every: number; everyMinutes: number }
+  | { type: "chance"; percent: number }
+  | { type: "ai"; question: string };
+
+/** 一条主动对话管道。多条管道各自计次，同一条消息最多开口一次。 */
+export type GatePipeline = {
+  id: string;
+  steps: GateStep[];
+};
+
+export type ProactivePolicy = {
+  pipelines: GatePipeline[];
+};
+
+/** 单条管道的游标。step 指向下一道还没通过的门。windowStartedMs 是这一轮检定窗口的起点。 */
+export type PipelineCursor = {
+  seen: number;
+  step: number;
+  awaitingAi: boolean;
+  awaitingSinceMs: number;
+  windowStartedMs: number;
+};
+
+/** 主动对话门的持久状态，按群一份。 */
+export type ProactiveState = {
+  lastMessageId: string;
+  pipelines: Record<string, PipelineCursor>;
+};
+
 export type BatchDecisionPolicy = {
   /**
    * @deprecated 请用 triggers[{type:interval}]；保留以兼容旧 pack。
@@ -141,13 +228,20 @@ export type PolicyPack = {
     /** 喊名字即唤醒（无需 @）：按规则内 match 命中正文即 wake，不计数、不禁言。 */
     summon?: RouteRule;
     keyword?: RouteRule;
+    /** 闲聊上的概率触发。未命中不短路，继续 default。 */
+    chance?: ChancePolicy;
     default: RouteRule;
   };
   mute?: MutePolicy;
   batchDecision?: BatchDecisionPolicy;
   /**
+   * 主动对话：次数门、概率门、AI 决策门可按管道串联。
+   * 与 route.chance（越等越高的闲聊概率）不是同一条路径。
+   */
+  proactive?: ProactivePolicy;
+  /**
    * 唤醒时注入近期缓冲聊天记录（泄流闸：只控时机，不限内容）。
-   * 缺省：enabled=true, maxMessages=40, maxChars=12000。
+   * 缺省：enabled=true, maxMessages=100, maxChars=200000。
    */
   wakeContext?: {
     enabled?: boolean;
@@ -181,6 +275,7 @@ export type PackView = {
   route: PolicyPack["route"];
   mute: MutePolicy | null;
   batchDecision: BatchDecisionPolicy | null;
+  proactive: ProactivePolicy | null;
   /** 绑定到本包的群 OpenID 列表。 */
   boundGroups: string[];
   /** 兼容工具：完整 pack.yaml 文本。 */
@@ -207,7 +302,8 @@ export type PackEdit =
       }>;
       mute?: MutePolicy | null;
     }
-  | { op: "set_batch"; batchDecision: BatchDecisionPolicy | null };
+  | { op: "set_batch"; batchDecision: BatchDecisionPolicy | null }
+  | { op: "set_proactive"; proactive: ProactivePolicy | null };
 
 export type PendingAction =
   | {
@@ -222,10 +318,25 @@ export type PendingAction =
 export type RouteDecision = {
   packId: string;
   matchedRule: RouteRuleKind;
+  /**
+   * execute：直接回复或直接做侧效。
+   * decide：不把本条交给即时会话，另开一次模型决策。
+   * observe：只缓冲，既不执行也不决策。
+   */
+  behavior: RouteBehavior | "observe";
   wake: boolean;
   buffer: boolean;
   matchedKeywords: string[];
   actions: PendingAction[];
+  /** 本次走到概率路由后的新状态；未走到则没有。 */
+  chanceState?: ChanceState;
+  chance?: {
+    rolled: boolean;
+    hit: boolean;
+    /** 0–100 的百分点。 */
+    percent: number;
+    reason: string;
+  };
 };
 
 export type GroupsConfig = {
@@ -253,6 +364,11 @@ export type BufferRecord = {
    * recall_event=插件自动撤回后写入的系统记录。批决策应知悉且勿重复操作。
    */
   kind?: "message" | "mute_event" | "recall_event";
+  /**
+   * 引用回复用的 msg_idx（形如 REFIDX_…）。
+   * 来自入站 message_scene.ext，不是 messageId。没有则无法引用这一句。
+   */
+  quoteId?: string;
   mute?: {
     seconds: number;
     keywords: string[];
