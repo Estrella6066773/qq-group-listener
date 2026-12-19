@@ -8,7 +8,7 @@ import {
 } from "../src/policy/matchers.js";
 
 describe("isMentioned", () => {
-  it("detects OpenClaw qqbot (@you) marker in body text", () => {
+  it("detects QQ (@you) marker in body text", () => {
     expect(isMentioned({ text: "[成员] 你好 (@you)" })).toBe(true);
     expect(isMentioned({ text: "(@you)" })).toBe(true);
     expect(isMentioned({ text: "普通闲聊" })).toBe(false);

@@ -22,9 +22,9 @@ export type ModelAsk = (request: DecisionRequest) => Promise<string>;
 const FALLBACK_PROMPT = `你被单独叫起来做一次决策，不是直接接话。
 先看近期群聊，决定要不要回复，或者要不要执行一个已经允许的动作。
 不需要就保持沉默。不要因为被叫醒而硬找话说。
-若决定回复：只发一条，用消息工具发到这个群。
+若决定回复：只输出插件要求的 JSON，把要发到群里的那句话写进 content，由插件代发，一次只发一条。
 若决定执行：直接做，不要再开一轮询问。
-若都不做：不要发送群消息。`;
+若都不做：pass 为 false，不填写 content，不要发送群消息。`;
 
 export function readDecisionPrompt(pack: PolicyPack): string {
   const name = pack.batchDecision?.promptFile;

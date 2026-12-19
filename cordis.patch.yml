@@ -1,0 +1,10 @@
+# qq-group-listener：DSH 原生插件入口。安装脚本把本包挂进 profile 后，由 bundle 加载这一层。
+- insert:
+    - id: qq-group-listener
+      name: qq-group-listener
+      config:
+        dryRun: false
+        pollIntervalMs: 1000
+        sweepIntervalMs: 60000
+        botMentionIds:
+          - "8A3EA698F2ABAFD0704489CD6A304406"

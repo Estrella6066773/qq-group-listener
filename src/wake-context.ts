@@ -1,7 +1,7 @@
 /**
  * 唤醒上下文：把插件缓冲里的近期群聊天拼成 prependContext。
  * 联动：before_prompt_build 在放行唤醒时注入；泄流闸只决定「何时」响应，不限制回复内容。
- * 注意：静默消息曾被 before_dispatch 吞掉，不会进入 OpenClaw 会话历史，必须由此旁路补回。
+ * 注意：静默消息不会进入该群的 DSH 会话历史，必须由此旁路补回。
  */
 
 import type { BufferRecord } from "./types.js";

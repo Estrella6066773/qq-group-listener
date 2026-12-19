@@ -1,7 +1,7 @@
 /**
  * 冲浪指南（策略包引擎）的共享类型。
  * 联动：load.ts 解析 YAML → PolicyPack；router / match-policy 求值；
- * PackEditor + Control UI 经 PackEdit / PackView 读写；Intake / Actions 消费路由结果。
+ * PackEditor + DSH 设置页经 PackEdit / PackView 读写；Intake / Actions 消费路由结果。
  *
  * 注意：扁平 keywords 已扣全局 excludeCategories；有 match 时以 AST 为准。
  */
@@ -34,7 +34,7 @@ export type MatchWithin = "any" | "all";
 
 /**
  * 关键词匹配规则（落盘于 route.keyword.match.rules）。
- * 联动：evaluateMatchPolicy 求值；Control UI / PackEditor 结构化编辑。
+ * 联动：evaluateMatchPolicy 求值；DSH 设置页 / PackEditor 结构化编辑。
  */
 export type MatchRule =
   | {
@@ -198,14 +198,14 @@ export type BatchDecisionPolicy = {
   intervalMinutes?: number;
   promptFile: string;
   deliveryChannelPrefix: string;
-  /** cron 建议轮询周期（分钟）；实际是否决策看 triggers。默认 1。 */
+  /** 批决策巡检周期（分钟，旧版给 cron 用）；DSH 适配层读它限制同一群最短轮询间隔，实际是否决策看 triggers。默认 1。 */
   pollEveryMinutes?: number;
   /** any=任一触发；all=全部同时满足。默认 any。 */
   combine?: "any" | "all";
   triggers?: BatchTrigger[];
 };
 
-/** 落盘批决策门闩，供 cron / 工具读取。 */
+/** 落盘批决策门闩，供插件巡检与 qq_group_policy 工具读取。 */
 export type BatchStatusFile = {
   groupOpenId: string;
   packId: string;
@@ -262,7 +262,7 @@ export type PolicyPack = {
   packDir: string;
 };
 
-/** Control UI / get_pack 返回的结构化视图。 */
+/** DSH 设置页 / get_pack 返回的结构化视图。 */
 export type PackView = {
   packId: string;
   version: string;

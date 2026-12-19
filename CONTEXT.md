@@ -1,8 +1,8 @@
 # 小龙虾的 QQ 群科学冲浪指南
 
-**Smart QQ Group Listener for OpenClaw**
+**Smart QQ Group Listener for DeepSeek Harness (DSH)**
 
-正式名称如上。性质上，本仓库是 OpenClaw 原生插件：在 QQ 群 always-on 入站路径上，用可替换的**策略包**决定唤醒、缓冲与侧效动作（即策略包引擎）。
+正式名称如上。性质上，本仓库是 DSH 原生插件：在 QQ 群 always-on 入站路径上，用可替换的**策略包**决定唤醒、缓冲与侧效动作（即策略包引擎）。
 
 下列词表只收领域术语；日常正文与产品界面用正式名／「QQ冲浪指南」，不把「策略包引擎」当产品主名。
 
@@ -25,7 +25,7 @@ _Avoid_: 判定结果、处理意见
 _Avoid_: 立即唤醒、硬触发
 
 **决策**:
-条件命中后单独开一轮模型，只让它决定要不要回复或执行。未命中不花模型。
+条件命中后把判断送进该群已经绑定的 DSH 会话，只让它决定要不要回复或执行。未命中不花模型。该群还没有会话时跳过，不另开独立模型。
 _Avoid_: 批处理、再问一次
 
 **概率路由**:
@@ -53,11 +53,11 @@ _Avoid_: 批处理、再问一次
 _Avoid_: 广播、推送
 
 **Intake**:
-把 OpenClaw `before_dispatch` 事件适配成引擎可处理的入站消息，并归一化群 OpenID。
+把 DSH 适配层轮询到的群消息适配成引擎可处理的入站消息，并归一化群 OpenID。
 _Avoid_: 钩子处理器、适配层
 
 **BufferStore**:
-群消息的本地持久化账本（JSONL）及游标，供定时决策读取，不触发模型。
+群消息的本地持久化账本（JSONL）及游标，供批决策巡检读取，不触发模型。
 _Avoid_: 日志、历史、缓存
 
 **StateStore**:
@@ -74,7 +74,7 @@ _Avoid_: 踢人、频道管理
 
 **BatchTrigger**:
 批决策的触发条件之一：时间间隔、待处理消息条数或空闲时长。
-_Avoid_: cron、定时器
+_Avoid_: cron
 
 **BatchGate**:
 根据 BatchTrigger 与缓冲游标算出是否 ready，并写入 `.batch.json` 门闩文件。

@@ -1,7 +1,7 @@
 /**
  * qq_group_policy：供 AI 热改策略 / 查批决策门闩。
  * 联动：写 packs/*.yaml 或 groups.yaml → PackRegistry 下次按 mtime 自动重载；
- * batch_ack 推进游标。须在 openclaw.plugin.json contracts.tools 声明。
+ * batch_ack 推进游标。DSH 插件入口通过 ctx.tools.register 暴露本工具。
  */
 
 import type { PackRegistry } from "../policy/load.js";

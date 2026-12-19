@@ -1,5 +1,5 @@
 /**
- * PackEditor：Control UI / Feature 操作共用的结构化编辑 seam。
+ * PackEditor：DSH 设置页与 qq_group_policy 共用的结构化编辑入口。
  * 联动：applyEdit → 原子写 keywords.yaml 或 pack.yaml → registry.invalidate；
  * getPackView 供 get_pack；unbindGroup 写 groups.yaml。
  *
@@ -43,8 +43,7 @@ function boundGroupsFor(registry: PackRegistry, packId: string): string[] {
 }
 
 /**
- * Feature session-action / Control UI 出站前净化：去掉 undefined，得到纯 JSON 对象树。
- * OpenClaw isPluginJsonValue 遇 undefined 即抛 “Feature output must be bounded JSON”。
+ * 设置页出站前净化：去掉 undefined，得到纯 JSON 对象树。
  */
 export function toFeatureJson<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T;

@@ -116,39 +116,36 @@ async function defaultFetchUrl(url: string): Promise<Buffer> {
   return buf;
 }
 
-let cachedOps: Pick<ImageFitDeps, "metadata" | "resize"> | null | undefined;
-
-async function openClawImageOps(): Promise<Pick<ImageFitDeps, "metadata" | "resize"> | null> {
-  if (cachedOps !== undefined) return cachedOps;
-  try {
-    const mod = (await import("openclaw/plugin-sdk/media-runtime")) as {
-      getImageMetadata: (buffer: Buffer) => Promise<ImageSize | null>;
-      resizeToJpeg: (params: {
-        buffer: Buffer;
-        maxSide: number;
-        quality: number;
-        withoutEnlargement?: boolean;
-      }) => Promise<Buffer>;
-    };
-    cachedOps = {
-      metadata: (buffer) => mod.getImageMetadata(buffer),
-      resize: (buffer, maxSide) =>
-        mod.resizeToJpeg({
-          buffer,
-          maxSide,
-          quality: IMAGE_READ_QUALITY,
-          withoutEnlargement: true,
-        }),
-    };
-  } catch {
-    cachedOps = null;
+/** 只读 JPEG / PNG 尺寸；其它格式返回 null，调用方保留原图。 */
+export function readImageSize(buffer: Buffer): ImageSize | null {
+  if (buffer.length >= 24 && buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4e && buffer[3] === 0x47) {
+    return { width: buffer.readUInt32BE(16), height: buffer.readUInt32BE(20) };
   }
-  return cachedOps;
+  if (buffer.length > 4 && buffer[0] === 0xff && buffer[1] === 0xd8) {
+    let offset = 2;
+    while (offset + 9 < buffer.length) {
+      if (buffer[offset] !== 0xff) break;
+      const marker = buffer[offset + 1];
+      const size = buffer.readUInt16BE(offset + 2);
+      if (marker >= 0xc0 && marker <= 0xc3) {
+        return { height: buffer.readUInt16BE(offset + 5), width: buffer.readUInt16BE(offset + 7) };
+      }
+      offset += 2 + size;
+    }
+  }
+  return null;
+}
+
+async function builtinImageOps(): Promise<Pick<ImageFitDeps, "metadata" | "resize">> {
+  return {
+    metadata: async (buffer) => readImageSize(buffer),
+    // 当前宿主没有内置缩放器时保留原图，避免阻断回复。
+    resize: async (buffer) => buffer,
+  };
 }
 
 async function resolveDeps(deps?: ImageFitDeps): Promise<ImageFitDeps> {
-  const ops = deps ?? (await openClawImageOps());
-  if (!ops) throw new Error("image resize is unavailable");
+  const ops = deps ?? (await builtinImageOps());
   return {
     metadata: deps?.metadata ?? ops.metadata,
     resize: deps?.resize ?? ops.resize,

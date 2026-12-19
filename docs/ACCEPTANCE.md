@@ -1,11 +1,12 @@
 # 验收清单（对照需求 A1–A7 / B1–B7）
 
 激活前置：
-- [ ] `plugins.entries.qq-group-listener.hooks.allowConversationAccess: true`
-- [ ] 插件已 link 安装并**重启** Gateway
-- [ ] 目标群 `requireMention: false`（always-on）
+- [ ] 已运行 `npm run build:dsh` 和 `npm run install:dsh` 把插件装进 DSH profile，并**重启** DSH
+- [ ] `cordis.patch.yml` 中 `qq-group-listener` 配置 `dryRun: false`（验收禁言前可先设 `true`）
+- [ ] 目标群已绑定在 `config/groups.yaml`
 - [ ] 群主已开「接收所有消息」；禁言验收前机器人已是群管理员
-- [ ] 建议先 `dryRun: true` 跑禁言路径
+- [ ] 设置页出现在 DSH「设置 → QQ冲浪指南」，并能读到已绑定群的 DSH 会话
+- [ ] 喊名字、主动对话、批决策和 `behavior: decide` 都送进该群会话；没有会话时跳过，不另开独立模型
 
 ## 监听（A）
 
@@ -13,7 +14,7 @@
 |---|---|---|---|
 | A1 | 非 @ 采集 | 普通消息出现在 buffer JSONL | |
 | A2 | 零唤醒 | A1 期间无对应 agent turn / token | |
-| A3 | 周期决策 | cron 到点读到新缓冲并决策一次 | |
+| A3 | 周期决策 | DSH 插件巡检到点读到新缓冲并决策一次 | |
 | A4 | 条件回复 | 命中提示词条件才主动发言 | |
 | A5 | 不重复 | 游标推进后同消息不二回 | |
 | A6 | 重启恢复 | 重启后缓冲/游标仍在 | |
@@ -34,7 +35,7 @@
 | B9 | 关键词撤回 | recallHitMessage=true 时命中即尝试撤回；成功出现 kind=recall_event；超时/无权限仅日志失败 | |
 | B10 | 唤醒带上下文 | @ 唤醒后 prompt 含近期缓冲聊天（prependContext）；不限制回复话题 | |
 
-## Control UI 结构化编辑（C）
+## 设置页结构化编辑（C）
 
 | ID | 项 | 通过标准 | 结果 |
 |---|---|---|---|

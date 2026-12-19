@@ -1,6 +1,6 @@
 /**
  * BufferStore：按群追加 JSONL，游标落盘。
- * 联动：wake=false 时 Intake 调用 append；cron 经 readSince / setCursor 批处理；
+ * 联动：wake=false 时 Intake 调用 append；批决策巡检经 readSince / setCursor 批处理；
  * BatchTrigger 用 pendingCount / lastBufferedAtMs。
  * 注意：append 用追加写；游标用 tmp+rename 原子写，避免半截 JSON。
  */

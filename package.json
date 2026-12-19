@@ -1,50 +1,52 @@
 {
   "name": "qq-group-listener",
-  "version": "0.4.0",
-  "description": "小龙虾的 QQ 群科学冲浪指南（Smart QQ Group Listener for OpenClaw）：按策略包决定唤醒/缓冲/禁言/撤回。",
+  "version": "0.5.0",
+  "description": "小龙虾的 QQ 群科学冲浪指南：DSH 上的 QQ 群策略包引擎，按群决定唤醒、缓冲、禁言与撤回。",
   "type": "module",
   "private": true,
-  "main": "./dist/index.js",
+  "main": "./dist/dsh/index.js",
   "exports": {
-    ".": "./dist/index.js"
+    ".": "./dist/dsh/index.js",
+    "./client": "./dist/dsh/client.js",
+    "./package.json": "./package.json"
   },
   "files": [
-    "dist",
+    "dist/dsh",
     "config",
     "packs",
-    "openclaw.plugin.json",
+    "cordis.patch.yml",
     "README.md",
     "CONTEXT.md",
     "docs"
   ],
   "scripts": {
-    "build": "tsc -p tsconfig.json && node scripts/bundle-entry.mjs && openclaw plugins build --root . && node scripts/patch-manifest.mjs",
+    "build": "npm run build:dsh",
+    "build:dsh": "tsc -p tsconfig.json && node scripts/bundle-dsh.mjs",
+    "install:dsh": "node scripts/install-dsh.mjs",
     "test": "vitest run",
-    "test:watch": "vitest",
-    "validate": "openclaw plugins validate --root . --json"
+    "test:watch": "vitest"
   },
-  "peerDependencies": {
-    "openclaw": ">=2026.9.4"
+  "dependencies": {
+    "yaml": "^2.7.0"
   },
   "devDependencies": {
     "@types/node": "^22.13.10",
     "esbuild": "0.28.2",
-    "openclaw": "^2026.9.5",
-    "typebox": "^1.3.17",
+    "react": "^18.3.1",
     "typescript": "^5.9.0",
-    "vitest": "^3.0.9",
-    "yaml": "^2.7.0"
+    "vitest": "^3.0.9"
   },
-  "openclaw": {
-    "extensions": [
-      "./dist/index.js"
-    ],
-    "controlUi": "./src/control-ui.ts",
-    "compat": {
-      "pluginApi": ">=2026.9.5"
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
     },
-    "build": {
-      "openclawVersion": "2026.9.5"
+    "client": {
+      "inject": [
+        "@deepseek-ai/dsh-client-connection",
+        "@deepseek-ai/dsh-client-ui-renderer",
+        "@deepseek-ai/dsh-client-ui-settings"
+      ],
+      "platform": "web"
     }
   },
   "engines": {

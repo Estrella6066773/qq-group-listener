@@ -1,6 +1,6 @@
 /**
  * 批决策门闩：根据 pack.batchDecision.triggers 写 .batch.json。
- * 联动：Intake 缓冲后 refresh；cron/工具读 ready；acknowledge 清门闩。
+ * 联动：Intake 缓冲后 refresh；DSH 插件巡检与 qq_group_policy 工具读 ready；acknowledge 清门闩。
  */
 
 import fs from "node:fs";

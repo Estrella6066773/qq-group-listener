@@ -120,7 +120,7 @@ export function extractModelText(result: unknown, depth = 0): string {
   return "";
 }
 
-const JSON_PLAN = `只输出一个 JSON 对象，不要其它文字：
+export const JSON_PLAN = `只输出一个 JSON 对象，不要其它文字：
 {"pass":false,"quoteId":"","messageId":"","content":"","reason":"","readMessageIds":[]}
 content 是要发到群里的一句话。messageId 必须复制你要接的那一行。
 quoteId 只有该行写了才填（形如 REFIDX_），没有就留空。插件会尽量回复这一句：五分钟内的消息直接回复它；更早的消息在有 quoteId 时用引用。
@@ -215,6 +215,18 @@ export function parseReplyPlan(raw: string, records: BufferRecord[]): ReplyPlan 
   const reason = typeof parsed.reason === "string" ? parsed.reason.trim().slice(0, 200) : "";
   const readMessageIds = cleanIdList(parsed.readMessageIds, records);
   return { pass, content, quoteId, messageId, reason, readMessageIds };
+}
+
+/**
+ * DSH 群会话可能按人设直接说话，不一定输出 JSON。
+ * 有 JSON 计划时仍按计划执行；没有 JSON 时把助手正文当作要发到群里的话。
+ */
+export function parseSessionReply(raw: string, records: BufferRecord[]): ReplyPlan {
+  const parsed = extractJsonObject(raw);
+  if (parsed) return parseReplyPlan(raw, records);
+  const content = cleanContent(raw);
+  if (!content) return emptyReplyPlan();
+  return { pass: true, content, quoteId: "", messageId: "", reason: "session-text", readMessageIds: [] };
 }
 
 function cleanIdList(value: unknown, records: BufferRecord[]): string[] {

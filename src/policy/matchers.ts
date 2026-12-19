@@ -78,7 +78,7 @@ function escapeRegExp(s: string): string {
 /**
  * 判定是否被 @ / 提及机器人。
  * 联动：Intake.toInbound → evaluate(mention 规则)；漏检会导致 wake=false 走 default 静默吞掉。
- * 注意：QQ 通道经 OpenClaw 后，正文里常见字面量 `(@you)`，未必带 rawEventType / mentions / <@appId>。
+ * 注意：QQ 入站正文里常见字面量 `(@you)` 或 `<@成员ID>`，未必带 rawEventType / mentions。
  */
 export function isMentioned(flags: {
   mentioned?: boolean;
@@ -94,7 +94,7 @@ export function isMentioned(flags: {
     return true;
   }
   const text = flags.text ?? "";
-  // OpenClaw qqbot 入站常把「@本机器人」渲染成正文里的 (@you)
+  // QQ 入站有时把「@本机器人」渲染成正文里的 (@you)
   if (/\(@you\)/i.test(text) || /(?<![A-Za-z0-9_])@you(?![A-Za-z0-9_])/i.test(text)) {
     return true;
   }

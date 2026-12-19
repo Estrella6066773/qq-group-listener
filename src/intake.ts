@@ -1,5 +1,5 @@
 /**
- * Intake：OpenClaw before_dispatch 事件 → InboundMessage + RouteDecision 副作用。
+ * Intake：QQ 群入站消息 → InboundMessage + RouteDecision 副作用。
  * 联动：PackRegistry → PolicyRouter → BufferStore / StateStore / MuteAction / RecallAction。
  *
  * 静默自动化：keyword 可 wake=false + onHit=countAndMaybeMute → 达阈自动禁言；
@@ -11,6 +11,7 @@
 
 import path from "node:path";
 import { presentImagesForRead } from "./image-fit.js";
+
 import { evaluate } from "./policy/router.js";
 import { isMentioned } from "./policy/matchers.js";
 import type { PackRegistry } from "./policy/load.js";
@@ -25,7 +26,7 @@ import {
   buildReadBackPrompt,
   buildSpeakPrompt,
   extractQuoteId,
-  parseReplyPlan,
+  parseSessionReply,
   SUMMON_REPLY_QUESTION,
   type ReplyPlan,
 } from "./proactive-reply.js";
@@ -40,6 +41,11 @@ import { buildMuteEventRecord } from "./actions/mute-event.js";
 import type { RecallAction } from "./actions/recall.js";
 import { buildRecallEventRecord } from "./actions/recall-event.js";
 import type { BufferRecord, InboundMessage, PolicyPack, RouteDecision } from "./types.js";
+
+/** Intake 只依赖动作对象上的这几个方法，由 DSH 适配层传入。 */
+export type MuteLike = Pick<MuteAction, "maybeMute">;
+export type RecallLike = Pick<RecallAction, "recallMessage">;
+export type GroupReplyLike = Pick<GroupReply, "sendGroupMessage">;
 
 export type IntakeLogger = {
   debug?: (msg: string) => void;
@@ -63,7 +69,7 @@ export type DispatchEvent = {
   raw?: unknown;
   mentions?: Array<{ is_you?: boolean }>;
   timestamp?: number;
-  /** OpenClaw originating channel：qqbot 入站为 "qqbot"；Control UI 打字为 "webchat"。 */
+  /** 入站渠道：QQ 群为 "qqbot"；设置页或桌面端输入为 "webchat"。 */
   channel?: string;
 };
 
@@ -81,7 +87,7 @@ export function groupIdFromSessionKey(sessionKey: unknown): string {
   return m ? normalizeGroupKey(m[1]) : "";
 }
 
-/** 仅处理 QQ 频道真实入站；放过 webchat / Control UI 等操作员输入。 */
+/** 仅处理 QQ 频道真实入站；放过设置页 / 桌面端等操作员输入。 */
 export function isQqbotInboundChannel(channel: unknown): boolean {
   const ch = String(channel ?? "")
     .trim()
@@ -96,8 +102,8 @@ export function toInbound(
 ): InboundMessage | null {
   const sessionKey = ctx?.sessionKey ?? event.sessionKey;
   const channel = event.channel ?? ctx?.channelId;
-  // 关键：群会话里从 Control UI 打字时 sessionKey 仍含 :group:，但 channel=webchat。
-  // 若只看 sessionKey 会误吞操作员输入（handled:true → 龙虾客户端像卡住）。
+  // 群会话里从设置页或桌面端打字时 sessionKey 仍含 :group:，但 channel=webchat。
+  // 若只看 sessionKey 会误吞操作员输入。
   if (!isQqbotInboundChannel(channel)) return null;
 
   const groupOpenId = groupIdFromSessionKey(sessionKey);
@@ -133,13 +139,13 @@ export class Intake {
     private registry: PackRegistry,
     private buffer: BufferStore,
     private stateDir: string,
-    private mute: MuteAction,
+    private mute: MuteLike,
     private logger: IntakeLogger = {},
     private appId?: string,
-    private recall?: RecallAction,
+    private recall?: RecallLike,
     private onDecide?: DecisionRunner,
     private ask?: ModelAsk,
-    private reply?: GroupReply,
+    private reply?: GroupReplyLike,
   ) {
     this.gate = new BatchGate(buffer);
     this.chances = new ChanceStore(stateDir);
@@ -441,7 +447,7 @@ export class Intake {
     const seen = new Set<string>();
     const askPlan = async (current: string, depth: number): Promise<ReplyPlan> => {
       const text = await this.ask!({ ...request, prompt: current });
-      const plan = parseReplyPlan(text, recent);
+      const plan = parseSessionReply(text, recent);
       const fresh = plan.readMessageIds.filter((id) => !seen.has(id));
       const mayRead = fresh.length > 0 && depth < 2 && (opening.status === "speak" || plan.pass);
       if (!mayRead) return plan;

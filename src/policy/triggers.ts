@@ -1,7 +1,7 @@
 /**
  * 批决策触发条件求值。
  * 联动：BufferStore 追加后由 Intake 调用 → 写入 .batch.json；
- * cron / qq_group_policy.batch_status 读取 ready 决定是否唤醒模型。
+ * DSH 插件巡检 / qq_group_policy.batch_status 读取 ready 决定是否唤醒模型。
  */
 
 import type { BatchDecisionPolicy, BatchTrigger } from "../types.js";
