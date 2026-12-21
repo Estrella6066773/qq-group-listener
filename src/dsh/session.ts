@@ -21,12 +21,27 @@ type GatewayLike = {
   invoke?: (request: Record<string, unknown>) => Promise<unknown> | unknown;
 };
 
+export type GroupHistoryAccessRef = {
+  channel: string;
+  chatId: string;
+  scope?: string;
+};
+
 type DshImServiceLike = {
   /**
    * 通知 dsh-im 把该 prompt 的回合当作「由聊天侧自行投递」的回合，
    * 会话同步（用户输入镜像与模型答案投递）不得把内部判断提示词或 JSON 发到群聊。
    */
   registerSelfDeliveredInput?: (rpcId: string) => (() => void) | void;
+  /**
+   * 为插件自行提交的群会话回合开放群记录与成员档案工具权限。
+   * 返回的清理函数在回合结束、超时或提交失败时调用；旧版 dsh-im 没有此接口时返回 null。
+   */
+  openGroupHistoryAccess?: (
+    sessionId: string,
+    rpcId: string,
+    ref: GroupHistoryAccessRef,
+  ) => Promise<(() => void) | null | undefined> | (() => void) | null | undefined;
 };
 
 type SessionEvent = {
@@ -135,6 +150,7 @@ function assistantText(event: SessionEvent): string {
 export class DshSessionRunner {
   private peer: unknown;
   private warnedMissingOrigin = false;
+  private warnedMissingGroupAccess = false;
 
   constructor(
     private readonly ctx: CtxLike,
@@ -167,6 +183,7 @@ export class DshSessionRunner {
     const requestId = `qq-${randomUUID()}`;
     const content = `${formatImSourcePrefix(options.source)}${prompt}`;
     const releaseSelfDelivered = this.trackSelfDeliveredInput(requestId);
+    let releaseGroupAccess: () => void = () => {};
     const releaseOrigin = () => {
       try {
         releaseSelfDelivered();
@@ -174,12 +191,29 @@ export class DshSessionRunner {
         /* ignore */
       }
     };
+    const releaseGroupTools = () => {
+      try {
+        releaseGroupAccess();
+      } catch {
+        /* ignore */
+      }
+      releaseGroupAccess = () => {};
+    };
     const timeoutMs = Math.max(1_000, this.timeoutMs);
     const collected: string[] = [];
     let started = false;
     let finished = false;
     let promptAccepted = false;
     let failure = "";
+
+    // dsh-im 的群记录/成员工具按“会话 + rpcId”授权，插件直接经 gateway 提交回合时
+    // 没有原生通道替它打开权限，所以要在提交前打开，回合结束后收回。
+    releaseGroupAccess = await this.openGroupToolAccess(
+      sessionId,
+      requestId,
+      groupOpenId,
+      options.source,
+    );
 
     let rejectWaiter: ((err: Error) => void) | undefined;
     let cleanup = () => {};
@@ -224,6 +258,8 @@ export class DshSessionRunner {
         // 已受理但还没结束的回合（例如超时后仍在排队执行）继续保持登记，
         // 防止迟到的会话事件被 dsh-im 会话同步镜像到群聊；登记会按 TTL 自动过期。
         if (finished || !promptAccepted) releaseOrigin();
+        // 超时也收回工具权限，避免已放弃等待的请求继续占用授权表。
+        releaseGroupTools();
         try {
           dispose?.();
         } catch {
@@ -250,9 +286,12 @@ export class DshSessionRunner {
       promptAccepted = true;
     } catch (err) {
       failure = err instanceof Error ? err.message : String(err);
+      const promptError = err instanceof Error ? err : new Error(failure);
       cleanup();
-      rejectWaiter?.(err instanceof Error ? err : new Error(failure));
-      throw err;
+      rejectWaiter?.(promptError);
+      // 这里直接抛出原错误，waiter 的拒绝必须自行消化，否则会产生未处理拒绝。
+      void waiter.catch(() => {});
+      throw promptError;
     }
 
     const text = await waiter;
@@ -276,6 +315,38 @@ export class DshSessionRunner {
       this.peer = null;
     }
     return this.peer;
+  }
+
+  private async openGroupToolAccess(
+    sessionId: string,
+    rpcId: string,
+    groupOpenId: string,
+    source: ImSourceContext | undefined,
+  ): Promise<() => void> {
+    try {
+      const dshIm = (this.ctx.get?.("dshIm") ?? (this.ctx as { dshIm?: unknown }).dshIm) as
+        | DshImServiceLike
+        | undefined;
+      if (typeof dshIm?.openGroupHistoryAccess !== "function") {
+        if (!this.warnedMissingGroupAccess) {
+          this.warnedMissingGroupAccess = true;
+          this.logger.warn?.(
+            "qq-group-listener: dsh-im 未提供 openGroupHistoryAccess，群记录与成员工具在本插件提交的回合中不可用",
+          );
+        }
+        return () => {};
+      }
+      const channel = String(source?.channel ?? "qq").trim() || "qq";
+      const chatId = String(source?.chatId ?? groupOpenId).trim();
+      if (!chatId) return () => {};
+      const dispose = await dshIm.openGroupHistoryAccess(sessionId, rpcId, { channel, chatId });
+      return typeof dispose === "function" ? dispose : () => {};
+    } catch (err) {
+      this.logger.warn?.(
+        `qq-group-listener: 打开群工具权限失败: ${err instanceof Error ? err.message : err}`,
+      );
+      return () => {};
+    }
   }
 
   /**

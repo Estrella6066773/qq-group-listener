@@ -50,6 +50,90 @@ describe("DSH session runner", () => {
     expect(released).toEqual(registered);
   });
 
+  it("opens group tool access for the submitted turn and releases it when the turn ends", async () => {
+    const listeners: Array<(session: { id: string }, event: Record<string, unknown>) => void> = [];
+    const opened: Array<{
+      sessionId: string;
+      rpcId: string;
+      ref: { channel: string; chatId: string };
+    }> = [];
+    let released = 0;
+    const ctx = {
+      dshIm: {
+        openGroupHistoryAccess: async (
+          sessionId: string,
+          rpcId: string,
+          ref: { channel: string; chatId: string },
+        ) => {
+          opened.push({ sessionId, rpcId, ref });
+          return () => {
+            released += 1;
+          };
+        },
+      },
+      typertGateway: {
+        invoke: async (request: { args?: { request?: { requestId?: string; sessionId?: string } } }) => {
+          const req = request.args?.request;
+          queueMicrotask(() => {
+            for (const listener of listeners) {
+              listener({ id: String(req?.sessionId) }, { type: "user/message", data: { source: { rpcId: req?.requestId } } });
+              listener(
+                { id: String(req?.sessionId) },
+                { type: "assistant/message", data: { message: { content: [{ type: "text", text: "收到" }] } } },
+              );
+              listener({ id: String(req?.sessionId) }, { type: "turn/end", data: {} });
+            }
+          });
+          return { ok: true };
+        },
+      },
+      on: (_event: string, listener: (session: { id: string }, event: Record<string, unknown>) => void) => {
+        listeners.push(listener);
+        return () => {
+          listeners.length = 0;
+        };
+      },
+    };
+    const runner = new DshSessionRunner(ctx as never, () => "session-1", {}, 2000);
+    await expect(
+      runner.ask("GROUP1", "你好", {
+        source: {
+          channel: "qq",
+          conversationType: "group",
+          senderId: "u1",
+          senderName: "小明",
+          chatId: "GROUP1",
+          botId: "qq_bot",
+        },
+      }),
+    ).resolves.toBe("收到");
+    expect(opened).toHaveLength(1);
+    expect(opened[0]?.sessionId).toBe("session-1");
+    expect(opened[0]?.rpcId).toMatch(/^qq-/);
+    expect(opened[0]?.ref).toEqual({ channel: "qq", chatId: "GROUP1" });
+    expect(released).toBe(1);
+  });
+
+  it("releases group tool access when the prompt is rejected", async () => {
+    let released = 0;
+    const ctx = {
+      dshIm: {
+        openGroupHistoryAccess: async () => () => {
+          released += 1;
+        },
+      },
+      typertGateway: {
+        invoke: async () => {
+          throw new Error("prompt failed");
+        },
+      },
+      on: () => () => {},
+    };
+    const runner = new DshSessionRunner(ctx as never, () => "session-1", {}, 2000);
+    await expect(runner.ask("GROUP1", "你好")).rejects.toThrow("prompt failed");
+    expect(released).toBe(1);
+  });
+
   it("prefixes IM source blocks in the dsh-im format and escapes markup", () => {
     const prefix = formatImSourcePrefix({
       channel: "qq",
