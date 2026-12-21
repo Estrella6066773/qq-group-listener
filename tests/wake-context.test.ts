@@ -7,6 +7,7 @@ function msg(partial: Partial<BufferRecord> & { text: string }): BufferRecord {
     messageId: partial.messageId ?? "m",
     groupOpenId: "G1",
     memberOpenId: partial.memberOpenId ?? "U1",
+    ...(partial.memberName ? { memberName: partial.memberName } : {}),
     text: partial.text,
     mentioned: false,
     timestampMs: partial.timestampMs ?? 1,
@@ -31,6 +32,13 @@ describe("wake-context", () => {
     expect(text).toContain("不限制你回复的话题或内容范围");
     expect(text).toContain("你好");
     expect(text).toContain("在吗");
+  });
+
+  it("shows the sender nickname alongside the OpenID", () => {
+    const text = formatWakeContext([
+      msg({ text: "你好", memberOpenId: "4FA5D6D1", memberName: "星之瞳&扉", timestampMs: 1000 }),
+    ]);
+    expect(text).toContain("星之瞳&扉 (4FA5D6D1): 你好");
   });
 
   it("replaces images, files, and links with markers", () => {

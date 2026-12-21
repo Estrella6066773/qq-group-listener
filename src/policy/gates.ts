@@ -12,7 +12,7 @@ import type {
   ProactivePolicy,
   ProactiveState,
 } from "../types.js";
-import { redactHeavyText } from "../wake-context.js";
+import { formatMemberLabel, redactHeavyText } from "../wake-context.js";
 
 /** AI 门在途超过此时长，下一条消息可以重问，避免重启后永远卡住。 */
 export const AI_WAIT_MS = 3 * 60 * 1000;
@@ -295,7 +295,7 @@ export function formatProactiveExcerpt(
       if (kind !== "message") {
         return `[${index + 1}] messageId=${rec.messageId}${quote} ${text}`;
       }
-      const who = rec.memberOpenId || "未知成员";
+      const who = formatMemberLabel(rec.memberName, rec.memberOpenId);
       return `[${index + 1}] messageId=${rec.messageId}${quote} ${who}: ${text}`;
     })
     .join("\n");

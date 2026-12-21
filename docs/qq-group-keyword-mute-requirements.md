@@ -1,5 +1,7 @@
 # QQ 群「关键词触发 + 自动禁言」需求文档
 
+> **档案说明：** 本文记录的是 OpenClaw 时期的需求，包括 `before_dispatch` 吞消息和 `requireMention`。这些机制在 DSH 和 IM 机器人插件 dsh-im 里不被支持。现行行为以 `docs/SYSTEM.md` 为准。
+
 > 交接给负责实现的 agent。动手前请先读「已验证的事实」与「必须先纠正的误解」两节。
 > 版本：v1.0 ｜ 2026-09-22 ｜ 关联：`qq-group-listener-requirements.md`（全量监听项目）
 

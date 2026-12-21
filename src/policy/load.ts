@@ -1,6 +1,6 @@
 /**
  * 加载 groups.yaml 与 packs/<id>/pack.yaml（及词表）。
- * 联动：Intake / 工具经 PackRegistry 取包；按 mtime 热重载，AI 改 YAML 后无需重启 Gateway。
+ * 联动：Intake / 工具经 PackRegistry 取包；按 mtime 热重载，AI 改 YAML 后无需重启 DSH。
  * 注意：群 OpenID 键一律大写；缺包时返回 null，由 Intake fail-open。
  */
 

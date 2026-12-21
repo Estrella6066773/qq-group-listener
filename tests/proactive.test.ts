@@ -8,6 +8,7 @@ import {
   emptyCursor,
   emptyProactiveState,
   evaluateProactive,
+  formatProactiveExcerpt,
   normalizeProactive,
 } from "../src/policy/gates.js";
 import { loadPack } from "../src/policy/load.js";
@@ -285,6 +286,13 @@ describe("quote reply plan", () => {
     },
   ];
 
+  it("labels excerpt speakers with nickname and OpenID", () => {
+    const text = formatProactiveExcerpt([
+      { ...records[0]!, memberName: "星之瞳&扉" },
+    ]);
+    expect(text).toContain("星之瞳&扉 (U): 王国在北方");
+  });
+
   it("reads msg_idx and ignores the temporary ref index", () => {
     expect(
       extractQuoteId({
@@ -442,5 +450,51 @@ describe("Intake proactive reply", () => {
     });
     const stored = buffer.readRecent("GROUP1", 5);
     expect(stored.find((rec) => rec.messageId === "m2")?.quoteId).toBe("REFIDX_story");
+  });
+
+  it("keeps a non-JSON proactive judgment response out of the group", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "qgl-proactive-leak-"));
+    tmpDirs.push(root);
+    fs.mkdirSync(path.join(root, "config"), { recursive: true });
+    fs.mkdirSync(path.join(root, "packs", "demo"), { recursive: true });
+    fs.writeFileSync(path.join(root, "config", "groups.yaml"), "groups:\n  GROUP1: demo\n", "utf8");
+    writePackObject(root, "demo", {
+      id: "demo",
+      version: "1",
+      route: { order: ["default"], default: { wake: false, buffer: true } },
+      proactive: {
+        pipelines: [
+          { id: "story", steps: [{ type: "count", every: 1 }, { type: "ai", question: "是否有故事" }] },
+        ],
+      },
+    });
+    const registry = new PackRegistry(root);
+    const buffer = new BufferStore(path.join(root, "data", "buffer"));
+    const ask = vi.fn(async () => "我判断这条只是闲聊，不应该主动发言。");
+    const sendGroupMessage = vi.fn(async () => ({ sent: true }));
+    const intake = new Intake(
+      registry,
+      buffer,
+      path.join(root, "data", "state"),
+      { maybeMute: vi.fn() } as unknown as MuteAction,
+      {},
+      undefined,
+      undefined,
+      undefined,
+      ask,
+      { sendGroupMessage },
+    );
+
+    await intake.handle({
+      channel: "qqbot",
+      senderId: "MEMBER1",
+      sessionKey: "agent:main:qqbot:group:GROUP1",
+      isGroup: true,
+      body: "今天吃饭",
+      messageId: "m1",
+    });
+    await vi.waitFor(() => expect(ask).toHaveBeenCalledOnce());
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(sendGroupMessage).not.toHaveBeenCalled();
   });
 });

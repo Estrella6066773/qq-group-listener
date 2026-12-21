@@ -35,6 +35,7 @@ proactive:
 
 batchDecision:
   promptFile: decision-prompt.md
+  # OpenClaw cron 曾用此前缀投递到群会话。DSH 由插件巡检直接送进已绑定会话，此字段只兼容旧配置。
   deliveryChannelPrefix: "qqbot:group:"
   pollEveryMinutes: 1
   combine: any

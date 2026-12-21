@@ -50,7 +50,7 @@ export function buildDecisionPrompt(input: {
     `群 OpenID：${input.groupOpenId}`,
     `触发原因：${input.reason}`,
     "",
-    "近期缓冲：",
+    "近期缓冲（每行发言成员显示为「昵称 (成员OpenID)」，正文里的 <@OpenID> 表示 @ 该成员）：",
     input.excerpt || "（缓冲为空）",
     "",
     "策略包要求：",

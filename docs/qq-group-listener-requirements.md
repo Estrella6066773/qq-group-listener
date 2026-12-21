@@ -1,5 +1,7 @@
 # QQ 群「全量监听 + 选择性回复」需求文档
 
+> **档案说明：** 本文记录的是 OpenClaw 时期的需求与钩子，包括 `before_dispatch`、`requireMention`、Control UI / webchat、cron `deliveryChannelPrefix`。这些机制在 DSH 和 IM 机器人插件 dsh-im 里不被支持。现行行为以 `docs/SYSTEM.md` 为准。
+
 > 交接给负责本项目的 agent。本文档只描述**需求、已验证的事实、目标架构与验收标准**，不含实现细节堆砌；动手前请先读完「已验证的事实」与「约束与风险」两节。
 
 - 文档版本：v1.0

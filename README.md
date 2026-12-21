@@ -35,7 +35,7 @@ npm run install:dsh -- --profile desktop
 
 脚本会把本仓库联接到 `~/.dsh/profiles/desktop/node_modules/qq-group-listener`，并写入该 profile 的 `bundles`。仓库移动后重新运行本脚本即可。
 
-3. 重启 DSH。设置页在「设置 → QQ冲浪指南」。DSH 的 QQ 渠道配置见 `~/.dsh/integrations/dsh-qq/config.json`；群历史来自 `~/.dsh/integrations/dsh-im/group-history.sqlite`（只读）。插件工作数据落在 `~/.dsh/integrations/qq-group-listener`。
+3. 重启 DSH。设置页在「设置 → QQ冲浪指南」。DSH 的 QQ 渠道配置见 `~/.dsh/integrations/dsh-qq/config.json`。dsh-im 支持 QQ 独占文本收件时，插件会自动用 `consumeInbound` 接管绑定的 QQ 机器人，并用 `replyChecked` / 群目标主动消息发回；不支持时回退只读轮询 `~/.dsh/integrations/dsh-im/group-history.sqlite`。插件工作数据落在 `~/.dsh/integrations/qq-group-listener`。
 
 ## 绑定群与策略包
 
@@ -61,17 +61,23 @@ groups:
 
 | 消息情况 | 结果 |
 |---|---|
-| 有人 @ 或回复机器人 | 立即唤醒该群的 DSH 会话 |
+| 有人 @ 机器人 | 独占模式下插件把消息送进该群的 DSH 会话并回复；回退轮询模式时由 dsh-im 处理；插件注入近期缓冲 |
+| 有人回复机器人但没有 @ | 只写入插件缓冲，不进入即时会话 |
 | 命中策略包词表 | 默认不唤醒；可撤回该条；滑动窗口内命中次数超过阈值则禁言 |
 | 其他普通群聊 | 不唤醒，写入缓冲，供之后批决策 |
 
 喊名字、主动开口和批决策会把判断送进该群已绑定的 DSH 会话；会话给出要发的话后，由插件发回 QQ 群。该群还没有 DSH 会话时，插件不会另开独立模型。
 
+### 入站模式（`inboundMode`）
+
+- `auto`（默认）：dsh-im 提供 `dshIm.inboundVersion=1` 且目标 QQ 机器人声明 `exclusive-text-consumer` 与 `reply-text-checked` 时，插件调用 `consumeInbound` 接管入站，回复优先走 `replyChecked` 的原消息路由，超出被动窗口或没有路由时走 `send` 的群目标草稿。此时 dsh-im 的原生会话桥接、私信和斜杠命令不再运行；事件 v1 只含文本，不含附件。
+- `history`：强制保留原先的群历史只读轮询，@ 消息继续由 dsh-im 原生桥接处理。
+
 ### 定时触发都在 DSH 插件内
 
 | 定时器 | 默认周期 | 做什么 |
 |---|---|---|
-| 群历史轮询（`pollIntervalMs`） | 1 秒 | 读取 `group-history.sqlite` 新增的 QQ 群消息，交给 Intake 做策略路由、缓冲、禁言和撤回 |
+| 群历史轮询（`pollIntervalMs`，回退模式） | 1 秒 | 读取 `group-history.sqlite` 新增的 QQ 群消息，交给 Intake 做策略路由、缓冲、禁言和撤回；独占收件接管后停止轮询 |
 | 巡检（`sweepIntervalMs`） | 60 秒 | ① 驱动主动对话管道；② 批决策门闩就绪时，把缓冲交给该群的 DSH 会话，并推进游标 |
 
 ## 开发与深入文档

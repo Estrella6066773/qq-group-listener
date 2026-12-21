@@ -1,7 +1,8 @@
 /**
  * 批决策触发条件求值。
  * 联动：BufferStore 追加后由 Intake 调用 → 写入 .batch.json；
- * DSH 插件巡检 / qq_group_policy.batch_status 读取 ready 决定是否唤醒模型。
+ * DSH 插件巡检 / qq_group_policy.batch_status 读取 ready 决定是否送进该群会话。
+ * 注意：deliveryChannelPrefix 只兼容 OpenClaw cron 投递，DSH 不按它选会话。
  */
 
 import type { BatchDecisionPolicy, BatchTrigger } from "../types.js";
@@ -30,7 +31,7 @@ export function normalizeBatchPolicy(
       : [];
   const out: BatchDecisionPolicy = {
     promptFile: raw.promptFile,
-    deliveryChannelPrefix: raw.deliveryChannelPrefix,
+    deliveryChannelPrefix: raw.deliveryChannelPrefix ?? "",
     combine: raw.combine === "all" ? "all" : "any",
     pollEveryMinutes: raw.pollEveryMinutes ?? 1,
     triggers,

@@ -1,29 +1,35 @@
 /**
  * DSH（DeepSeek Harness）Cordis 插件入口：把 QQ 群科学冲浪引擎接到本地 DSH。
  * 联动：
- * - 轮询 dsh-im 写入的 group-history.sqlite，把 QQ 群消息交给 Intake 做策略路由；
+ * - dsh-im 提供 QQ 独占文本收件（inboundMode=auto 且能力可用）时，用 consumeInbound 接管绑定的 QQ 群消息；
+ *   否则回退到只读轮询 group-history.sqlite，把 QQ 群消息交给 Intake 做策略路由；
  * - 决策/主动对话/批决策都送进该群已经绑定的 DSH 会话，由会话产出回复后再发回 QQ；
+ * - 独占模式下 @ 唤醒也由插件送进群会话并回复；回退轮询模式时 @ 仍由 dsh-im 原生桥接处理；
  * - 唤醒回合通过 ctx.systemPrompt.context 注入近期群聊缓冲；
  * - 通过 ctx.tools.register 暴露 qq_group_policy，并通过设置页管理策略包。
  * 注意：群历史只读；QQ 密钥只放在内存；动态上下文关闭模板插值，避免群聊里的 {{...}} 被当成变量。
  * 没有绑定会话时不另开独立模型请求。
+ * 注意：DSH 没有 OpenClaw 的 before_dispatch。独占模式会关闭 dsh-im 原生桥接（含私信与斜杠命令），
+ * 事件 v1 不携带附件；回退轮询模式则沿用 dsh-im 对未 @ 消息不送进会话的行为。
  */
 
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import type { GroupReply } from "../actions/reply.js";
 import { Intake, resolveDataPaths, type DispatchEvent } from "../intake.js";
 import { PackRegistry, loadPluginConfig } from "../policy/load.js";
 import { BufferStore } from "../store/buffer.js";
 import { BatchGate } from "../store/batch-gate.js";
-import { CONTEXT_MESSAGE_CAP, formatWakeContext } from "../wake-context.js";
+import { CONTEXT_MESSAGE_CAP, formatMemberLabel, formatWakeContext } from "../wake-context.js";
 import { buildDecisionPrompt, readDecisionPrompt, type DecisionRequest, type DecisionRunner, type ModelAsk } from "../decision.js";
 import { formatProactiveExcerpt } from "../policy/gates.js";
-import { JSON_PLAN, parseSessionReply } from "../proactive-reply.js";
+import { JSON_PLAN, parseReplyPlan, parseSessionReply } from "../proactive-reply.js";
 import { createPolicyToolHandlers } from "../tools/policy-tool.js";
-import type { BufferRecord, PolicyPack } from "../types.js";
-import { GroupHistorySource, type GroupHistoryRow } from "./group-history.js";
+import type { BufferRecord, InboundMessage, PolicyPack } from "../types.js";
+import { DshImExclusiveConsumer, type DshImService } from "./dsh-im-consumer.js";
+import { GroupHistorySource, formatHistoryText, type GroupHistoryRow } from "./group-history.js";
 import { QqActionRouter } from "./qq-auth.js";
 import { registerSettingsRpc } from "./rpc.js";
 import { DshSessionRunner } from "./session.js";
@@ -51,6 +57,11 @@ export type DshListenerConfig = {
   wakeContextMaxMessages?: number;
   /** 是否监听 dsh-im 绑定事件并读取 state.json 做 session → 群映射；默认 true。 */
   sessionBindings?: boolean;
+  /**
+   * 入站模式：auto 在 dsh-im 支持 QQ 独占文本收件时接管入站，否则回退群历史轮询；
+   * history 强制只轮询 group-history.sqlite。
+   */
+  inboundMode?: "auto" | "history";
   sessionTimeoutMs?: number;
 };
 
@@ -123,6 +134,12 @@ function resolveLogger(ctx: CtxLike): LoggerLike {
   };
 }
 
+/**
+ * 从 dsh-im 群历史正文判断是否 @ 了本机器人。
+ * 联动：sqlite 保存的是 raw.content，里面仍有 `<@机器人成员ID>`；
+ * dsh-im 送进会话的提示词会把这段抹掉，所以插件只能从群历史认 @。
+ * 注意：botMentionIds 为空时，把 @ 未知成员的消息当作 @ 机器人。
+ */
 function detectMentioned(
   text: string,
   botMentionIds: Set<string>,
@@ -237,6 +254,8 @@ export async function apply(ctx: CtxLike, rawConfig: DshListenerConfig = {}): Pr
   const knownMemberIds = new Set<string>();
   const sessionToGroup = new Map<string, string>();
   const history = new GroupHistorySource(groupHistoryDb, logger);
+  const inboundMode: "auto" | "history" = config.inboundMode === "history" ? "history" : "auto";
+  let exclusive: DshImExclusiveConsumer | undefined;
 
   const sessionIdForGroup = (groupOpenId: string): string => {
     refreshSessionState();
@@ -254,8 +273,20 @@ export async function apply(ctx: CtxLike, rawConfig: DshListenerConfig = {}): Pr
     Number(config.sessionTimeoutMs) || 120_000,
   );
 
+  const sendGroupMessage: GroupReply["sendGroupMessage"] = async (input) => {
+    if (exclusive?.isActive()) {
+      const result = await exclusive.sendGroupMessage(input);
+      // 独占模式下 find bot 失败等本地错误不悄悄改走旧 QQ API，避免两个身份同时发言。
+      return result;
+    }
+    return router.sendGroupMessage(input);
+  };
+  const replyAdapter = { sendGroupMessage };
+
   const sendPlanReply = async (groupOpenId: string, recent: BufferRecord[], raw: string): Promise<boolean> => {
-    const plan = parseSessionReply(raw, recent);
+    // 决策与批决策提示词要求只输出 JSON 计划；没有合格计划就保持沉默，
+    // 不能把模型的判断理由或半截 JSON 当群聊正文发出去。
+    const plan = parseReplyPlan(raw, recent);
     if (!plan.pass || !plan.content) {
       logger.debug?.(
         `qq-group-listener: stay quiet group=${groupOpenId} pass=${plan.pass} reason=${plan.reason}`,
@@ -265,7 +296,7 @@ export async function apply(ctx: CtxLike, rawConfig: DshListenerConfig = {}): Pr
     const target =
       recent.find((rec) => plan.messageId && rec.messageId === plan.messageId) ??
       recent.find((rec) => plan.quoteId && rec.quoteId === plan.quoteId);
-    const result = await router.sendGroupMessage({
+    const result = await sendGroupMessage({
       groupOpenId,
       content: plan.content,
       ...(plan.quoteId ? { quoteId: plan.quoteId } : {}),
@@ -304,6 +335,60 @@ export async function apply(ctx: CtxLike, rawConfig: DshListenerConfig = {}): Pr
     }
   };
 
+  /**
+   * 独占收件模式下，@ 等 wake=true 的消息不再经过 dsh-im 原生桥接。
+   * 插件把原消息送进该群绑定的 DSH 会话，再把回复按原消息路由发回 QQ 群。
+   */
+  const wakeInExclusive = async (msg: InboundMessage): Promise<void> => {
+    // 群历史轮询模式仍由 dsh-im 原生桥接处理 @，这里不重复提交回合。
+    if (!exclusive?.isActive()) return;
+    const recent = buffer.readRecent(msg.groupOpenId, 20);
+    // 独占模式不经过 dsh-im 原生桥接，来源增强不会自动加；这里给会话补上发言者标签，
+    // 模型才知道是群里哪位成员在说话（昵称和 OpenID 对应 dsh-im 来源块里的 senderId/senderName）。
+    const speaker = formatMemberLabel(msg.memberName, msg.memberOpenId);
+    const prompt = speaker === "未知成员" ? msg.text : `${speaker}: ${msg.text}`;
+    try {
+      // 带上与 dsh-im 原生 QQ 通道一致的来源块，模型才能像在 IM 会话里一样分辨发送者；
+      // dsh-im 的 injected-context 会在 pre-step 把它拆成 plugin:dsh-im 来源提示。
+      const raw = await sessions.ask(msg.groupOpenId, prompt, {
+        source: {
+          channel: "qq",
+          conversationType: "group",
+          senderId: msg.memberOpenId,
+          senderName: msg.memberName,
+          chatId: msg.groupOpenId,
+          botId: exclusive.botIdForGroup(msg.groupOpenId),
+        },
+      });
+      const plan = parseSessionReply(raw, recent);
+      if (!plan.pass || !plan.content) {
+        logger.debug?.(
+          `qq-group-listener: wake stay quiet group=${msg.groupOpenId} pass=${plan.pass} reason=${plan.reason}`,
+        );
+        return;
+      }
+      const target =
+        recent.find((rec) => plan.messageId && rec.messageId === plan.messageId) ??
+        recent.find((rec) => plan.quoteId && rec.quoteId === plan.quoteId);
+      const result = await sendGroupMessage({
+        groupOpenId: msg.groupOpenId,
+        content: plan.content,
+        ...(plan.quoteId ? { quoteId: plan.quoteId } : {}),
+        replyToMessageId: target?.messageId ?? msg.messageId,
+        replyToTimestampMs: target?.timestampMs ?? msg.timestampMs,
+      });
+      if (!result.sent) {
+        logger.warn?.(
+          `qq-group-listener: wake 回复发送失败 group=${msg.groupOpenId} ${result.reason ?? ""}`,
+        );
+      }
+    } catch (err) {
+      logger.error?.(
+        `qq-group-listener: wake 回合失败 group=${msg.groupOpenId}: ${err instanceof Error ? err.message : err}`,
+      );
+    }
+  };
+
   const intake = new Intake(
     registry,
     buffer,
@@ -314,12 +399,51 @@ export async function apply(ctx: CtxLike, rawConfig: DshListenerConfig = {}): Pr
     router,
     decide,
     ask,
-    router,
+    replyAdapter,
+    wakeInExclusive,
   );
 
   const disposers: Array<() => void> = [];
   const pushDisposer = (value: unknown) => {
     if (typeof value === "function") disposers.push(value as () => void);
+  };
+
+  // 群历史轮询切到独占收件时，用同一份 messageId 集合防止同一条消息被处理两次。
+  const handledMessageKeys = new Set<string>();
+  const claimMessage = (key: string): boolean => {
+    if (handledMessageKeys.has(key)) return false;
+    handledMessageKeys.add(key);
+    while (handledMessageKeys.size > 5000) {
+      const first = handledMessageKeys.values().next().value;
+      if (typeof first !== "string") break;
+      handledMessageKeys.delete(first);
+    }
+    return true;
+  };
+
+  const ensureExclusiveInstance = (service: DshImService): DshImExclusiveConsumer => {
+    if (!exclusive) {
+      exclusive = new DshImExclusiveConsumer(
+        service,
+        async (consumed) => {
+          const dispatch = consumed.event;
+          router.noteGroupBot(consumed.groupOpenId, consumed.botId);
+          if (dispatch.senderId) knownMemberIds.add(dispatch.senderId);
+          if (!registry.getForGroup(consumed.groupOpenId)) return;
+          if (!claimMessage(`qq:${consumed.groupOpenId}:${dispatch.messageId}`)) return;
+          try {
+            await intake.handle(dispatch);
+          } catch (err) {
+            logger.error?.(
+              `qq-group-listener: 独占事件处理失败 group=${consumed.groupOpenId}: ${err instanceof Error ? err.message : err}`,
+            );
+            throw err;
+          }
+        },
+        { resolveBotIdForGroup: (group) => router.botIdForGroup(group), logger },
+      );
+    }
+    return exclusive;
   };
 
   // activeIds：会话绑定的群里出现过的人，用来在未配置 botMentionIds 时排除 @ 其他人。
@@ -332,7 +456,9 @@ export async function apply(ctx: CtxLike, rawConfig: DshListenerConfig = {}): Pr
     for (const group of Object.keys(bindings)) {
       const pack = registry.getForGroup(group);
       if (!pack) continue;
-      const recent = history.recent(group, maxHydrate);
+      // 已有缓冲时要回看足够多的群历史，才能把旧的 `[file]` 占位补成附件正文。
+      const lookback = Math.max(maxHydrate, buffer.lineCount(group));
+      const recent = history.recent(group, Math.min(lookback, 500));
       for (const row of recent) {
         if (row.senderId) knownMemberIds.add(row.senderId);
         // 重启后不必等到下一条新消息，也能记下群所属的 QQ 应用（多机器人时用于选对密钥）。
@@ -343,17 +469,36 @@ export async function apply(ctx: CtxLike, rawConfig: DshListenerConfig = {}): Pr
         continue;
       }
       if (buffer.lineCount(group) > 0) {
+        // 旧缓冲里的纯附件消息只有 `[file]`。启动时用 dsh-im 附件表补上文件名和本地路径。
+        const texts = new Map(recent.map((row) => [row.platformMessageId, formatHistoryText(row)]));
+        const rewritten = buffer.replaceTexts(group, texts);
+        if (rewritten > 0) {
+          logger.info?.(`qq-group-listener: 已补全 ${rewritten} 条缓冲附件正文 group=${group}`);
+        }
+        // 旧缓冲没有成员昵称；启动时用群历史的 sender_name 补齐，唤醒上下文才分得清是谁。
+        const names = new Map(
+          recent
+            .map((row) => [row.platformMessageId, row.senderName.trim()] as const)
+            .filter(([, name]) => Boolean(name)),
+        );
+        const named = buffer.replaceMemberNames(group, names);
+        if (named > 0) {
+          logger.info?.(`qq-group-listener: 已补全 ${named} 条缓冲成员昵称 group=${group}`);
+        }
         gate.refresh(group, pack);
         continue;
       }
       let lastRecord: BufferRecord | null = null;
       for (const row of recent) {
+        const text = formatHistoryText(row);
         const mentioned = detectMentioned(row.text, botMentionIds, knownMemberIds, defaultAppId);
+        const senderName = row.senderName.trim();
         const record: BufferRecord = {
           messageId: row.platformMessageId,
           groupOpenId: group,
           memberOpenId: row.senderId,
-          text: row.text || (row.type !== "text" ? `[${row.type}]` : ""),
+          ...(senderName ? { memberName: senderName } : {}),
+          text,
           mentioned,
           timestampMs: row.sentAt || row.receivedAt || Date.now(),
           packId: pack.id,
@@ -587,12 +732,11 @@ export async function apply(ctx: CtxLike, rawConfig: DshListenerConfig = {}): Pr
     );
   }
 
-  let polling = false;
-  const pollOnce = async (): Promise<void> => {
+  const pollOnce = async (): Promise<boolean> => {
     ensureHistoryReady();
-    if (lastRowId === null) return;
+    if (lastRowId === null) return false;
     const rows = history.fetchSince(lastRowId, 200);
-    if (rows.length === 0) return;
+    if (rows.length === 0) return false;
     for (const row of rows) {
       lastRowId = Math.max(lastRowId, row.rowid);
       if (row.senderId) knownMemberIds.add(row.senderId);
@@ -600,25 +744,153 @@ export async function apply(ctx: CtxLike, rawConfig: DshListenerConfig = {}): Pr
       if (!group) continue;
       router.noteGroupScope(group, row.platformScope);
       if (!registry.getForGroup(group)) continue;
+      if (!claimMessage(`qq:${group}:${row.platformMessageId}`)) continue;
       const mentioned = detectMentioned(row.text, botMentionIds, knownMemberIds, defaultAppId);
+      const senderName = row.senderName.trim();
       const event: DispatchEvent = {
-        body: row.text || (row.type !== "text" ? `[${row.type}]` : ""),
+        body: formatHistoryText(row),
         senderId: row.senderId,
+        ...(senderName ? { senderName } : {}),
+        // Intake 仍从 sessionKey 的 :group: 段取群号。这里合成内部键，不是 OpenClaw 会话键。
         sessionKey: `qqbot:group:${group}`,
         isGroup: true,
         messageId: row.platformMessageId,
         rawEventType: mentioned ? "GROUP_AT_MESSAGE_CREATE" : "GROUP_MESSAGE_CREATE",
         mentions: mentioned ? [{ is_you: true }] : [],
         timestamp: row.sentAt || row.receivedAt || Date.now(),
-        channel: "qqbot",
+        channel: "qq",
       };
       try {
+        // DSH 不能在入站前吞掉消息。handle 的返回值只留给旧测试；
+        // 未 @ 的群消息本来就不会被 dsh-im 送进会话。
         await intake.handle(event);
       } catch (err) {
         logger.error?.(
           `qq-group-listener: 处理群消息失败 group=${group}: ${err instanceof Error ? err.message : err}`,
         );
       }
+    }
+    return true;
+  };
+
+  let pollInFlight: Promise<boolean> | null = null;
+  const runPollOnce = (): Promise<boolean> => {
+    if (pollInFlight) return pollInFlight;
+    const task = pollOnce()
+      .catch((err) => {
+        logger.error?.(
+          `qq-group-listener: 群历史轮询失败: ${err instanceof Error ? err.message : err}`,
+        );
+        return false;
+      })
+      .finally(() => {
+        if (pollInFlight === task) pollInFlight = null;
+      });
+    pollInFlight = task;
+    return task;
+  };
+
+  const exclusiveBotIds = (qqBots: Array<{ botId: string; channel: string }>): string[] => {
+    const desired = new Set<string>();
+    const groups = registry.listBindings().groups;
+    const appIds = new Set<string>();
+    for (const group of Object.keys(groups)) {
+      const appId = router.appIdForGroup(group);
+      if (appId) appIds.add(appId);
+    }
+    for (const appId of appIds) {
+      const botId = router.botIdForAppId(appId);
+      if (botId) desired.add(botId);
+    }
+    if (desired.size === 0 && qqBots.length === 1) desired.add(qqBots[0]!.botId);
+    return [...desired];
+  };
+
+  let exclusiveStarting = false;
+  let exclusiveNextAttemptAt = 0;
+  let exclusiveNoticeLogged = false;
+  let exclusiveFailureLoggedAt = 0;
+
+  const reconcileExclusive = async (): Promise<void> => {
+    if (inboundMode === "history" || cleanedUp || exclusiveStarting) return;
+    let service: DshImService | undefined;
+    try {
+      service = (ctx.get?.("dshIm") ?? ctx.dshIm) as DshImService | undefined;
+    } catch {
+      service = undefined;
+    }
+    const supported =
+      Boolean(service) &&
+      typeof service?.listBots === "function" &&
+      typeof service?.consumeInbound === "function" &&
+      (typeof service?.inboundVersion !== "number" || service.inboundVersion >= 1);
+    if (!supported) {
+      if (!exclusiveNoticeLogged) {
+        exclusiveNoticeLogged = true;
+        logger.info?.("qq-group-listener: dsh-im 暂不支持 QQ 独占文本收件，继续轮询群历史");
+      }
+      exclusiveNextAttemptAt = Date.now() + 10_000;
+      return;
+    }
+    exclusiveStarting = true;
+    try {
+      const bots = await service!.listBots!();
+      const qqBots = (Array.isArray(bots) ? bots : []).filter(
+        (bot) => bot && bot.channel === "qq" && typeof bot.botId === "string" && bot.botId,
+      );
+      const desired = exclusiveBotIds(qqBots);
+      if (desired.length === 0) {
+        // 还没绑定群或找不到对应机器人时继续轮询群历史，稍后再试。
+        exclusiveNextAttemptAt = Date.now() + 5_000;
+        return;
+      }
+      const consumer = ensureExclusiveInstance(service!);
+      const missing = desired.filter((botId) => !consumer.hasConsumer(botId));
+      if (missing.length === 0) return;
+      ensureHistoryReady();
+      if (!consumer.isActive() && lastRowId !== null) {
+        // 切换前先把群历史里已落盘但未处理的行处理完，避免切换窗口漏消息。
+        for (let i = 0; i < 20; i++) {
+          if (!(await runPollOnce())) break;
+        }
+      }
+      for (const botId of missing) {
+        if (cleanedUp) return;
+        try {
+          const ok = await consumer.subscribeBot(botId);
+          if (!ok) {
+            logger.info?.(
+              `qq-group-listener: QQ 机器人 ${botId} 未声明独占收件或校验回复能力，跳过接管`,
+            );
+          }
+        } catch (err) {
+          const now = Date.now();
+          if (now - exclusiveFailureLoggedAt > 60_000) {
+            exclusiveFailureLoggedAt = now;
+            logger.warn?.(
+              `qq-group-listener: 接管 QQ 独占收件失败 bot=${botId}: ${err instanceof Error ? err.message : err}`,
+            );
+          }
+        }
+      }
+      if (consumer.isActive()) {
+        logger.info?.(
+          `qq-group-listener: 已启用 dsh-im 独占收件 bots=${consumer.activeBotIds().join(",")}`,
+        );
+      } else {
+        exclusiveNextAttemptAt = Date.now() + 10_000;
+      }
+    } catch (err) {
+      const now = Date.now();
+      if (now - exclusiveFailureLoggedAt > 60_000) {
+        exclusiveFailureLoggedAt = now;
+        logger.warn?.(
+          `qq-group-listener: 独占收件准备失败: ${err instanceof Error ? err.message : err}`,
+        );
+      }
+      exclusiveNextAttemptAt = Date.now() + 10_000;
+    } finally {
+      exclusiveStarting = false;
     }
   };
 
@@ -693,22 +965,22 @@ export async function apply(ctx: CtxLike, rawConfig: DshListenerConfig = {}): Pr
   const sweepIntervalMs = Math.max(1000, Number(config.sweepIntervalMs) || 60_000);
 
   const pollTimer = setInterval(() => {
-    if (polling || cleanedUp) return;
-    polling = true;
-    void pollOnce()
-      .catch((err) => {
-        logger.error?.(
-          `qq-group-listener: 群历史轮询失败: ${err instanceof Error ? err.message : err}`,
-        );
-      })
-      .finally(() => {
-        polling = false;
-      });
+    if (cleanedUp || exclusiveStarting || exclusive?.isActive()) return;
+    if (inboundMode === "auto" && Date.now() >= exclusiveNextAttemptAt) {
+      exclusiveNextAttemptAt = Date.now() + 2_000;
+      void reconcileExclusive();
+      if (exclusiveStarting) return;
+    }
+    void runPollOnce();
   }, pollIntervalMs);
   pollTimer.unref?.();
 
   const sweepTimer = setInterval(() => {
     if (cleanedUp) return;
+    if (inboundMode === "auto" && !exclusiveStarting) {
+      // 策略包热重载或新绑定可能让新的机器人需要接管，巡检时补一次。
+      void reconcileExclusive();
+    }
     const nowMs = Date.now();
     try {
       intake.sweepProactive(nowMs);
@@ -736,6 +1008,13 @@ export async function apply(ctx: CtxLike, rawConfig: DshListenerConfig = {}): Pr
     cleanedUp = true;
     clearInterval(pollTimer);
     clearInterval(sweepTimer);
+    try {
+      exclusive?.close();
+    } catch {
+      /* ignore */
+    }
+    exclusive = undefined;
+    handledMessageKeys.clear();
     for (const dispose of disposers.reverse()) {
       try {
         dispose();
@@ -752,8 +1031,13 @@ export async function apply(ctx: CtxLike, rawConfig: DshListenerConfig = {}): Pr
     process.once("exit", cleanup);
   }
 
+  if (inboundMode === "auto") {
+    // 不阻塞插件加载：dsh-im 服务可能晚一点才提供，失败时由轮询定时器重试。
+    void reconcileExclusive();
+  }
+
   logger.info?.(
-    `qq-group-listener ready (DSH): root=${rootDir} data=${dataDir} groups=${Object.keys(registry.listBindings().groups).length} dryRun=${dryRun} botIds=${botMentionIds.size} poll=${pollIntervalMs}ms sweep=${sweepIntervalMs}ms`,
+    `qq-group-listener ready (DSH): root=${rootDir} data=${dataDir} groups=${Object.keys(registry.listBindings().groups).length} dryRun=${dryRun} botIds=${botMentionIds.size} inbound=${inboundMode} poll=${pollIntervalMs}ms sweep=${sweepIntervalMs}ms`,
   );
 }
 

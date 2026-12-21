@@ -1,6 +1,9 @@
 /**
  * 主动对话的模型往返：从入站取出可引用的 msg_idx，解析模型给出的回复计划。
- * 联动：Intake 把计划交给 ReplyAction。引用用 message_reference，不走 5 分钟被动 msg_id。
+ * 联动：Intake 把计划交给 ReplyAction。五分钟内优先用平台 messageId 做被动回复；
+ * 更早的消息才依赖 quoteId 写入 message_reference。
+ * 注意：OpenClaw 入站能从 message_scene.ext 取出 REFIDX_…。
+ * dsh-im 的 QQ 群历史不保存引用索引，DSH 路径上 extractQuoteId 通常得到空字符串。
  */
 
 import type { BufferRecord } from "./types.js";
@@ -123,7 +126,7 @@ export function extractModelText(result: unknown, depth = 0): string {
 export const JSON_PLAN = `只输出一个 JSON 对象，不要其它文字：
 {"pass":false,"quoteId":"","messageId":"","content":"","reason":"","readMessageIds":[]}
 content 是要发到群里的一句话。messageId 必须复制你要接的那一行。
-quoteId 只有该行写了才填（形如 REFIDX_），没有就留空。插件会尽量回复这一句：五分钟内的消息直接回复它；更早的消息在有 quoteId 时用引用。
+quoteId 只有该行写了才填（形如 REFIDX_），没有就留空。插件会尽量回复这一句：五分钟内的消息直接回复它；更早的消息在有 quoteId 时用引用。DSH 群历史通常没有 quoteId，这时只填 messageId。
 readMessageIds 只在必须阅读某几条消息里的图片、文件或链接时填写，每项必须是窗口里的 messageId。能凭文字回复就留空数组。
 不要编造不存在的 id。`;
 
@@ -224,6 +227,11 @@ export function parseReplyPlan(raw: string, records: BufferRecord[]): ReplyPlan 
 export function parseSessionReply(raw: string, records: BufferRecord[]): ReplyPlan {
   const parsed = extractJsonObject(raw);
   if (parsed) return parseReplyPlan(raw, records);
+  // 模型显然在尝试输出 JSON 计划但格式坏了时宁可沉默，也不能把半截 JSON 或判断过程当群聊正文发出去。
+  const trimmed = raw.trim();
+  if (/^```/.test(trimmed) || /^\{/.test(trimmed) || /"(?:pass|quoteId|messageId|readMessageIds)"\s*:/.test(trimmed)) {
+    return emptyReplyPlan();
+  }
   const content = cleanContent(raw);
   if (!content) return emptyReplyPlan();
   return { pass: true, content, quoteId: "", messageId: "", reason: "session-text", readMessageIds: [] };

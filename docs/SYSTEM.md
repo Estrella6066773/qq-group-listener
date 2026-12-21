@@ -45,12 +45,22 @@ wakeContext:
 
 ## 入站路径
 
-1. DSH 插件入口轮询 `dsh-im` 写入的 `group-history.sqlite`（默认 1 秒）；新行按 `messages.rowid` 交给 `Intake`。`@` 消息仍由 dsh-im 送进该群的 DSH 会话。
-2. `Intake` 仅处理 `platform_group_id` 在大写归一化后绑定到策略包的 QQ 群消息；普通文本与附件占位统一成 `InboundMessage`。
-3. 查 `config/groups.yaml` 得到 PolicyPack（热读）；未绑定则放行（fail open）。
-4. `PolicyRouter` 按 `route.order` 短路求值。
-5. 若 `wake=false`：写入 `BufferStore`，刷新 `.batch.json` 门闩，返回 `{ handled: true }`。
-6. 若有侧效（如禁言）：先执行再按 `wake` 决定放行或吞掉。
+插件按 `inboundMode` 选择入站来源，默认 `auto`：
+
+1. **独占文本收件（优先）**：dsh-im 提供 `ctx.dshIm.inboundVersion=1`，且绑定群对应的 QQ 机器人声明了 `exclusive-text-consumer` 与 `reply-text-checked` 能力时，插件调用 `consumeInbound` 接管该机器人的入站文本。事件按 `eventId`/`messageId` 去重，群聊归一成 `InboundMessage` 交给 `Intake`；私信与未绑定的群确认接收但不处理。此模式会关闭 dsh-im 原生桥接（含私信与斜杠命令），事件 v1 不携带附件。
+2. **群历史轮询（回退）**：dsh-im 不支持独占收件，或 `inboundMode: history` 时，插件以只读方式轮询 `group-history.sqlite`（默认 1 秒），新行按 `messages.rowid` 交给 `Intake`。纯附件消息会补上附件名和本地路径。
+3. `Intake` 仅处理群 OpenID 大写归一化后绑定到策略包的 QQ 群消息。
+4. 查 `config/groups.yaml` 得到 PolicyPack（热读）；未绑定则不介入。
+5. `PolicyRouter` 按 `route.order` 短路求值。
+6. 若 `wake=false`：写入 `BufferStore`，刷新 `.batch.json` 门闩。插件自己不另开即时回合。
+7. 若有侧效（如禁言、撤回）：插件直接调用 QQ 接口；独占收件事件里的 `botId` 会映射回 dsh-qq 配置的 `appId` 以选对机器人密钥。DSH 没有 OpenClaw 的 `before_dispatch`，回退模式下已经被 @ 的消息拦不住 dsh-im 已经开始的即时回合。
+8. 独占模式下 `decision.wake=true`（如 @）：插件把原消息送进该群已绑定的 DSH 会话，再把会话回复按原消息路由发回 QQ 群；回退轮询模式下 @ 仍由 dsh-im 原生桥接处理。
+
+### 回复发送
+
+- 独占模式下，消息仍在约 4.5 分钟被动窗口内且有原消息路由时，用 `dshIm.replyChecked` 按原 `reply` 路由回复；`reply-result-unknown` 等结果不确定错误不重发。
+- 没有可用路由或已超出窗口时，用 `dshIm.send` 的草稿群目标 `{kind:'group', route:{groupOpenId}}` 主动发送。
+- 回退轮询模式下沿用插件自己的 QQ API 动作层（`QqActionRouter`），禁言与撤回在任何模式下都走这套动作层。
 
 ## 路由语义
 
@@ -97,7 +107,7 @@ wakeContext:
 
 本条若已经在即时回复、正在判断喊名字，或单独决策，次数照计，但概率门、AI 门和开口会推迟到下一条安静消息。没有新消息时，每分钟按小时概率再掷一次；连着未中也不会补一次。
 
-通过之后插件把判断送进该群已经绑定的 DSH 会话，让它从窗口里**选一句**回复。这次判断最多看一百条，其中的图片、文件和链接换成标记。模型可以在 JSON 的 `readMessageIds` 里点名要看的消息，插件再用原文问一轮，写出最终回复；这一轮还可以再点名一次。选中的消息若仍在约 4.5 分钟内，发送时带上它的 `msg_id`，作为对那一句的回复。入站若还带 `msgIdx` / `message_scene.ext` 里的 `REFIDX_…`，会记到缓冲的 `quoteId`，并写入 `message_reference` 做引用气泡。回复或引用被拒时，退回一条不带关联的主动消息。
+通过之后插件把判断送进该群已经绑定的 DSH 会话，让它从窗口里**选一句**回复。这次判断最多看一百条，其中的图片、文件和链接换成标记。模型可以在 JSON 的 `readMessageIds` 里点名要看的消息，插件再用原文问一轮，写出最终回复；这一轮还可以再点名一次。选中的消息若仍在约 4.5 分钟内，独占模式用 `replyChecked` 按原消息路由回复，回退模式带上它的 `msg_id` 作为对那一句的回复。OpenClaw 入站曾从 `message_scene.ext` 取出 `REFIDX_…` 作为 `quoteId`；dsh-im 的 QQ 群历史和独占事件都不保存这个索引，所以引用气泡在 DSH 路径上通常做不到。独占模式下超出窗口或没有路由时退回一条不带关联的主动消息。
 
 示例（两个包的默认配置）是一条 `check` 管道：平均约每 50 条、或平均约每小时，随机做一次检定，可能连着两次，也可能很久不中。检定标准是话题是否值得深入讨论；和世界观设计或文字创作有关则必须介入。
 
@@ -129,7 +139,7 @@ match:
 
 流程：
 
-1. 用户发消息 → 命中 keyword → `handled: true`（零模型调用）
+1. 用户发消息 → 命中 keyword。未 @ 时规则不唤醒会话；独占模式下由插件决定不送进会话，回退模式下 dsh-im 本来也不送进会话。插件自己也不另开即时回合。
 2. 原消息若 `buffer: true` 写入 JSONL（`kind: message`）
 3. 若 `recallHitMessage`：调用官方 `DELETE /v2/groups/{group_openid}/messages/{message_id}`；成功则追加 `kind: recall_event`
 4. `countAndMaybeMute` 计数；达阈则 `MuteAction` 执行禁言
@@ -182,7 +192,7 @@ DSH **设置 → QQ冲浪指南** 提供结构化管理：群绑定、已接入�
 
 ## 会话
 
-- `@` 唤醒：dsh-im 把消息交给该群已经绑定的 DSH 会话，插件只注入缓冲上下文；该会话的回复由 dsh-im 发回 QQ 群。
+- `@` 唤醒：独占模式下插件把消息交给该群已经绑定的 DSH 会话，并把会话回复按原消息路由发回 QQ 群；回退模式下由 dsh-im 把消息交给会话并自行回复，插件只注入缓冲上下文。
 - 喊名字、主动对话、批决策、`behavior: decide`：插件向同一条 DSH 会话提交回合，再按会话回复决定是否发回 QQ 群。
 - 该群还没有绑定会话时，插件记录失败并跳过，不另开独立模型请求。
 

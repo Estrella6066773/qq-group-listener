@@ -3,6 +3,7 @@
  * 联动：wake=false 时 Intake 调用 append；批决策巡检经 readSince / setCursor 批处理；
  * BatchTrigger 用 pendingCount / lastBufferedAtMs。
  * 注意：append 用追加写；游标用 tmp+rename 原子写，避免半截 JSON。
+ * replaceTexts 只改已有行的正文，行数不变。
  */
 
 import fs from "node:fs";
@@ -90,6 +91,73 @@ export class BufferStore {
     } catch {
       return 0;
     }
+  }
+
+  /**
+   * 按 messageId 给旧缓冲记录补上成员昵称。
+   * 联动：DSH 启动时从 dsh-im 群历史补全旧的 memberOpenId 记录，供唤醒上下文显示。
+   * 注意：只补缺失的昵称，不增删行，批决策游标的 consumedLines 仍然有效。
+   */
+  replaceMemberNames(groupOpenId: string, names: Map<string, string>): number {
+    const file = this.bufferPath(groupOpenId);
+    if (!fs.existsSync(file) || names.size === 0) return 0;
+    const raw = fs.readFileSync(file, "utf8");
+    const lines = raw.split(/\r?\n/);
+    let changed = 0;
+    const next = lines.map((line) => {
+      if (!line.trim()) return line;
+      try {
+        const rec = JSON.parse(line) as BufferRecord;
+        if (rec.kind && rec.kind !== "message") return line;
+        if (rec.memberName) return line;
+        const name = names.get(rec.messageId)?.trim();
+        if (!name) return line;
+        changed += 1;
+        return JSON.stringify({ ...rec, memberName: name });
+      } catch {
+        return line;
+      }
+    });
+    if (changed === 0) return 0;
+    const tmp = `${file}.tmp`;
+    fs.writeFileSync(tmp, next.join("\n").replace(/\n*$/, "\n"), "utf8");
+    fs.renameSync(tmp, file);
+    return changed;
+  }
+
+  /**
+   * 按 messageId 补写已落盘记录的正文。
+   * 联动：DSH 启动时用 dsh-im 附件补全旧的 `[file]` 占位。
+   * 注意：不增删行，批决策游标的 consumedLines 仍然有效。
+   */
+  replaceTexts(groupOpenId: string, texts: Map<string, string>): number {
+    const file = this.bufferPath(groupOpenId);
+    if (!fs.existsSync(file) || texts.size === 0) return 0;
+    const raw = fs.readFileSync(file, "utf8");
+    const lines = raw.split(/\r?\n/);
+    let changed = 0;
+    const next = lines.map((line) => {
+      if (!line.trim()) return line;
+      try {
+        const rec = JSON.parse(line) as BufferRecord;
+        if (rec.kind && rec.kind !== "message") return line;
+        const text = texts.get(rec.messageId);
+        if (!text || rec.text === text) return line;
+        const placeholder = !String(rec.text ?? "").trim() || /^\[[^\]]+\]$/.test(String(rec.text).trim());
+        const addsAttachment = text.includes("[附件") && !String(rec.text ?? "").includes("[附件");
+        // 只补全占位或缺少附件行的旧记录，避免改写已经完整的正文。
+        if (!placeholder && !addsAttachment) return line;
+        changed += 1;
+        return JSON.stringify({ ...rec, text });
+      } catch {
+        return line;
+      }
+    });
+    if (changed === 0) return 0;
+    const tmp = `${file}.tmp`;
+    fs.writeFileSync(tmp, next.join("\n").replace(/\n*$/, "\n"), "utf8");
+    fs.renameSync(tmp, file);
+    return changed;
   }
 
   /**

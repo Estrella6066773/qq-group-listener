@@ -40,6 +40,7 @@ export class QqActionRouter {
   private bots = new Map<string, BotEntry>();
   private secrets = new Map<string, string>();
   private groupApps = new Map<string, string>();
+  private groupBots = new Map<string, string>();
   private muteActions = new Map<string, MuteAction>();
   private recallActions = new Map<string, RecallAction>();
   private replyActions = new Map<string, ReplyAction>();
@@ -66,6 +67,49 @@ export class QqActionRouter {
     const match = /^app:(\d+)$/.exec(platformScope.trim());
     if (!group || !match?.[1]) return;
     this.groupApps.set(group, match[1]);
+  }
+
+  /**
+   * dsh-im 独占收件事带 botId 而不是 platformScope。
+   * 记下群使用的 botId，并从配置里反查对应 appId，供禁言/撤回/主动消息的密钥选择使用。
+   */
+  noteGroupBot(groupOpenId: string, botId: string): void {
+    const group = groupOpenId.trim().toUpperCase();
+    const bot = botId.trim();
+    if (!group || !bot) return;
+    this.groupBots.set(group, bot);
+    if (!this.loaded) this.reloadConfig(false);
+    for (const entry of this.bots.values()) {
+      if (entry.botId === bot) {
+        this.groupApps.set(group, entry.appId);
+        break;
+      }
+    }
+  }
+
+  /** 按 appId 找到 dsh-qq 配置里的 botId；找不到时返回空字符串。 */
+  botIdForAppId(appId: string): string {
+    if (!this.loaded) this.reloadConfig(false);
+    const id = appId.trim();
+    if (!id) return "";
+    const entry = this.bots.get(id);
+    if (entry?.botId) return entry.botId;
+    for (const bot of this.bots.values()) {
+      if (bot.appId === id && bot.botId) return bot.botId;
+    }
+    return "";
+  }
+
+  /** 某个群对应的 botId；优先取独占收件事记录，其次退回配置解析。 */
+  botIdForGroup(groupOpenId: string): string {
+    if (!this.loaded) this.reloadConfig(false);
+    const group = groupOpenId.trim().toUpperCase();
+    const known = this.groupBots.get(group);
+    if (known) return known;
+    const byApp = this.botIdForAppId(this.appIdForGroup(group));
+    if (byApp) return byApp;
+    const entries = [...this.bots.values()].filter((bot) => bot.botId);
+    return entries.length === 1 ? entries[0]!.botId ?? "" : "";
   }
 
   /** 群对应的 appId；未记录时退回显式配置或第一个机器人。 */

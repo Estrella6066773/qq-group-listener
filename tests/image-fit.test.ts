@@ -65,6 +65,14 @@ describe("image resolution fit", () => {
     ]);
   });
 
+  it("finds dsh-im local image paths that have no file extension", () => {
+    const text =
+      "[附件1] 类型:图片 文件名:shot.jpg 本地:C:\\Users\\Estre\\.dsh\\integrations\\dsh-im\\group-files\\g\\m\\fileid";
+    expect(findImageRefs(text)).toEqual([
+      "C:\\Users\\Estre\\.dsh\\integrations\\dsh-im\\group-files\\g\\m\\fileid",
+    ]);
+  });
+
   it("replaces an image url with a smaller local file", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "qq-image-fit-"));
     const written: Buffer[] = [];

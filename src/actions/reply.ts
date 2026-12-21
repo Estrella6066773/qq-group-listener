@@ -2,6 +2,7 @@
  * ReplyAction：POST /v2/groups/{group_openid}/messages 主动发言。
  * 有 quoteId 时附带 message_reference，引用缓冲里的某一句。
  * 引用被拒时再发一条不带引用的主动消息，避免这次开口整个丢掉。
+ * 注意：dsh-im 的 QQ 群历史目前给不出 REFIDX quoteId；五分钟内仍可用 messageId 被动回复。
  */
 
 import type { MuteAction } from "./mute.js";

@@ -11,6 +11,8 @@ export type InboundMessage = {
   messageId: string;
   groupOpenId: string;
   memberOpenId: string;
+  /** 发送者群昵称；来自 dsh-im 独占事件 actor.name 或群历史 sender_name。 */
+  memberName?: string;
   text: string;
   mentioned: boolean;
   timestampMs: number;
@@ -197,7 +199,11 @@ export type BatchDecisionPolicy = {
    */
   intervalMinutes?: number;
   promptFile: string;
-  deliveryChannelPrefix: string;
+  /**
+   * OpenClaw cron 曾用此前缀把批决策投递到 `qqbot:group:…` 会话。
+   * DSH 批决策由插件巡检直接送进该群已绑定会话，此字段只兼容旧策略包，运行时不读取。
+   */
+  deliveryChannelPrefix?: string;
   /** 批决策巡检周期（分钟，旧版给 cron 用）；DSH 适配层读它限制同一群最短轮询间隔，实际是否决策看 triggers。默认 1。 */
   pollEveryMinutes?: number;
   /** any=任一触发；all=全部同时满足。默认 any。 */
@@ -354,6 +360,8 @@ export type BufferRecord = {
   messageId: string;
   groupOpenId: string;
   memberOpenId: string;
+  /** 发送者群昵称；供唤醒上下文和决策摘要把 OpenID 显示成可分辨的成员。 */
+  memberName?: string;
   text: string;
   mentioned: boolean;
   timestampMs: number;
@@ -366,7 +374,8 @@ export type BufferRecord = {
   kind?: "message" | "mute_event" | "recall_event";
   /**
    * 引用回复用的 msg_idx（形如 REFIDX_…）。
-   * 来自入站 message_scene.ext，不是 messageId。没有则无法引用这一句。
+   * OpenClaw 来自入站 message_scene.ext，不是 messageId。
+   * dsh-im 的 QQ 群历史不保存这个索引；没有时只能在约 4.5 分钟内用 messageId 做被动回复。
    */
   quoteId?: string;
   mute?: {

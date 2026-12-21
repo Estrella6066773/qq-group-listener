@@ -10,7 +10,9 @@ description: |
   未命中则落到 default，只缓冲。主动开口不走这条短路，而走下方 proactive 管道。
 
   【@ / 提及】命中 mention 时即时唤醒模型（wake=true）；本条也写入缓冲（buffer=true），
-  便于后续唤醒时拼出完整聊天记录。仅处理 QQ 频道真实入站（channel=qqbot）。
+  便于后续唤醒时拼出完整聊天记录。仅处理 IM 机器人写入群历史的 QQ 入站（channel=qq）。
+  未 @ 的消息不会被 dsh-im 送进该群会话。已被 @ 的消息即使同时命中关键词，插件也拦不住已经开始的即时回合。
+  OpenClaw 曾靠 before_dispatch 吞掉入站；DSH 没有这个钩子。
 
   【喊名字】正文出现「艾丽卡」等称呼、但没有 @ 时，不直接回复。插件先判断要不要回：
   只是随口提到就不回；对方在跟你说话、话题值得深入，或和世界观设计、文字创作有关，才回。
@@ -20,8 +22,9 @@ description: |
   对发送者做滑动窗口计数（onHit=countAndMaybeMute）；并立即撤回该条消息（recallHitMessage=true）。
   匹配规则：combine=any，只命中槟榔、大果。词表见 keywords.yaml。
 
-  【泄流闸】插件只控制「何时」唤醒；唤醒时通过 before_prompt_build 注入近期缓冲聊天记录，
+  【泄流闸】插件只控制「何时」响应；唤醒时通过 DSH 的 systemPrompt.context 注入近期缓冲聊天记录，
   不限制 agent 回复的话题范围。禁言/撤回是旁路动作，不是内容审查。
+  OpenClaw 的 before_prompt_build / prependContext 在 DSH 里不存在。
 
   【自动撤回】官方 DELETE /v2/groups/{group_openid}/messages/{message_id}；
   须机器人是群管理员；发送超过约 2 分钟不可撤回。成功后追加 kind=recall_event。
@@ -51,7 +54,7 @@ wakeContext:
   maxChars: 200000
 
 route:
-  # 短路求值：按 order 依次尝试，命中即停止。仅 channel=qqbot 的真实入站会走本路由。
+  # 短路求值：按 order 依次尝试，命中即停止。仅 QQ 群真实入站会走本路由。
   order:
     - mention   # @ / 被机器人提及
     - summon    # 喊名字（无需 @）
@@ -112,6 +115,7 @@ mute:
 
 batchDecision:
   promptFile: decision-prompt.md
+  # OpenClaw cron 曾用此前缀投递到群会话。DSH 由插件巡检直接送进已绑定会话，此字段只兼容旧配置。
   deliveryChannelPrefix: "qqbot:group:"
   pollEveryMinutes: 1
   combine: any

@@ -18,6 +18,9 @@ const IMAGE_EXT = /\.(?:jpe?g|png|gif|webp|bmp|heic)(?:$|[?#])/i;
 const URL_RE = /https?:\/\/[^\s<>"')\]]+/gi;
 const WIN_PATH_RE =
   /[A-Za-z]:\\(?:[^\\/:*?"<>|\r\n]+\\)*[^\\/:*?"<>|\r\n]+\.(?:jpe?g|png|gif|webp|bmp)/gi;
+/** dsh-im 把群文件存成无扩展名的 UUID 路径；图片行上仍要按本地路径读取。 */
+const WIN_PATH_ANY_RE =
+  /[A-Za-z]:\\(?:[^\\/:*?"<>|\r\n]+\\)*[^\\/:*?"<>|\r\n]+/gi;
 
 export type ImageSize = { width: number; height: number };
 
@@ -102,6 +105,10 @@ export function findImageRefs(text: string): string[] {
       if (imageLine || IMAGE_EXT.test(match)) push(match);
     }
     for (const match of line.match(WIN_PATH_RE) ?? []) push(match);
+    // 图片行上的 dsh-im 本地文件没有扩展名，扩展名规则对不上，仍按整段路径读取。
+    if (imageLine) {
+      for (const match of line.match(WIN_PATH_ANY_RE) ?? []) push(match);
+    }
   }
   return found;
 }

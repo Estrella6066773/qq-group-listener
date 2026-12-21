@@ -69,6 +69,61 @@ describe("BufferStore", () => {
     const second = store.readSince(g);
     expect(second.records.map((r) => r.messageId)).toEqual(["c"]);
   });
+
+  it("backfills missing member names without moving the cursor", () => {
+    const store = new BufferStore(tmp());
+    const g = "C3E939C7B5642D6C67C990CFB945967E";
+    store.append({
+      messageId: "legacy-1",
+      groupOpenId: g,
+      memberOpenId: "m",
+      text: "旧消息",
+      mentioned: false,
+      timestampMs: 1,
+      packId: "addiction-mute",
+      matchedRule: "default",
+    });
+    store.setCursor(g, {
+      lastMessageId: "legacy-1",
+      lastTimestampMs: 1,
+      consumedLines: 1,
+      lastDecisionAtMs: 1,
+    });
+    const named = store.replaceMemberNames(g, new Map([["legacy-1", "某普通的上班族"]]));
+    expect(named).toBe(1);
+    expect(store.readRecent(g, 1)[0]?.memberName).toBe("某普通的上班族");
+    // 已有昵称不重复改写。
+    expect(store.replaceMemberNames(g, new Map([["legacy-1", "别人"]]))).toBe(0);
+    expect(store.readCursor(g).consumedLines).toBe(1);
+  });
+
+  it("rewrites placeholder file text without moving the cursor", () => {
+    const store = new BufferStore(tmp());
+    const g = "C3E939C7B5642D6C67C990CFB945967E";
+    store.append({
+      messageId: "file-1",
+      groupOpenId: g,
+      memberOpenId: "m",
+      text: "[file]",
+      mentioned: false,
+      timestampMs: 1,
+      packId: "addiction-mute",
+      matchedRule: "default",
+    });
+    store.setCursor(g, {
+      lastMessageId: "file-1",
+      lastTimestampMs: 1,
+      consumedLines: 1,
+      lastDecisionAtMs: 1,
+    });
+    const changed = store.replaceTexts(
+      g,
+      new Map([["file-1", "[附件1] 类型:图片 文件名:shot.jpg 本地:C:\\tmp\\shot"]]),
+    );
+    expect(changed).toBe(1);
+    expect(store.readRecent(g, 1)[0]?.text).toContain("文件名:shot.jpg");
+    expect(store.readCursor(g).consumedLines).toBe(1);
+  });
 });
 
 describe("StateStore", () => {

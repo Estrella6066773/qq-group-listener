@@ -7,6 +7,9 @@
  * 均不为此唤醒即时 agent；成功后写入 mute_event / recall_event 供批决策阅读。
  *
  * 注意：失败时 fail-open（返回 undefined，不吞消息）；群 OpenID 必须大写。
+ * 注意：OpenClaw 曾用 before_dispatch 返回 `{ handled: true }` 吞掉入站。
+ * DSH 没有这个钩子，轮询发生在 dsh-im 已经决定是否送进会话之后。
+ * 下面的返回值留给旧测试；DSH 适配层忽略它。未 @ 的消息由 dsh-im 自己不投递。
  */
 
 import path from "node:path";
@@ -26,7 +29,7 @@ import {
   buildReadBackPrompt,
   buildSpeakPrompt,
   extractQuoteId,
-  parseSessionReply,
+  parseReplyPlan,
   SUMMON_REPLY_QUESTION,
   type ReplyPlan,
 } from "./proactive-reply.js";
@@ -58,18 +61,28 @@ export type DispatchEvent = {
   body?: string;
   content?: string;
   senderId?: string;
+  /** 发送者群昵称（dsh-im 独占事件 actor.name / 群历史 sender_name）。 */
+  senderName?: string;
   sessionKey?: string;
   isGroup?: boolean;
   messageId?: string;
   id?: string;
   rawEventType?: string;
-  /** QQ 全量消息上的引用索引，ext 里有 msg_idx=REFIDX_… */
+  /**
+   * OpenClaw QQ 入站曾带 message_scene.ext 里的 msg_idx=REFIDX_…。
+   * dsh-im 的 QQ 群历史目前不保存引用索引，DSH 路径上这个字段通常为空。
+   */
   message_scene?: { ext?: unknown };
   messageScene?: { ext?: unknown };
   raw?: unknown;
   mentions?: Array<{ is_you?: boolean }>;
+  /** dsh-im 独占收件事直接给出的 @ 判断，优先于从正文猜。 */
+  mentioned?: boolean;
   timestamp?: number;
-  /** 入站渠道：QQ 群为 "qqbot"；设置页或桌面端输入为 "webchat"。 */
+  /**
+   * 入站渠道。DSH / dsh-im 使用 "qq"；旧测试仍可能写 "qqbot"。
+   * OpenClaw Control UI 的 "webchat" 在 DSH 里不会出现，守卫只挡误入的操作员输入。
+   */
   channel?: string;
 };
 
@@ -87,12 +100,16 @@ export function groupIdFromSessionKey(sessionKey: unknown): string {
   return m ? normalizeGroupKey(m[1]) : "";
 }
 
-/** 仅处理 QQ 频道真实入站；放过设置页 / 桌面端等操作员输入。 */
+/**
+ * 只接受 QQ 群真实入站。
+ * DSH 适配层写 channel=qq；旧测试和旧配置仍可能写 qqbot。
+ * OpenClaw 的 webchat / Control UI 守卫在 DSH 里用不到，但空渠道和非 QQ 渠道仍拒绝，避免误把操作员输入当群消息。
+ */
 export function isQqbotInboundChannel(channel: unknown): boolean {
   const ch = String(channel ?? "")
     .trim()
     .toLowerCase();
-  return ch === "qqbot" || ch.startsWith("qqbot:");
+  return ch === "qq" || ch.startsWith("qq:") || ch === "qqbot" || ch.startsWith("qqbot:");
 }
 
 export function toInbound(
@@ -102,8 +119,8 @@ export function toInbound(
 ): InboundMessage | null {
   const sessionKey = ctx?.sessionKey ?? event.sessionKey;
   const channel = event.channel ?? ctx?.channelId;
-  // 群会话里从设置页或桌面端打字时 sessionKey 仍含 :group:，但 channel=webchat。
-  // 若只看 sessionKey 会误吞操作员输入。
+  // OpenClaw Control UI：群会话里打字时 sessionKey 仍含 :group:，但 channel=webchat。
+  // DSH 没有这条路径；守卫仍只放行 qq / qqbot，避免误处理。
   if (!isQqbotInboundChannel(channel)) return null;
 
   const groupOpenId = groupIdFromSessionKey(sessionKey);
@@ -112,16 +129,19 @@ export function toInbound(
 
   const text = String(event.body ?? event.content ?? "");
   const mentioned = isMentioned({
+    mentioned: event.mentioned,
     rawEventType: event.rawEventType,
     mentions: event.mentions,
     text,
     appId,
   });
 
+  const memberName = String(event.senderName ?? "").trim();
   return {
     messageId: String(event.messageId ?? event.id ?? `${groupOpenId}:${Date.now()}`),
     groupOpenId,
     memberOpenId: String(event.senderId ?? ""),
+    ...(memberName ? { memberName } : {}),
     text,
     mentioned,
     timestampMs: Number(event.timestamp) || Date.now(),
@@ -146,6 +166,11 @@ export class Intake {
     private onDecide?: DecisionRunner,
     private ask?: ModelAsk,
     private reply?: GroupReplyLike,
+    /**
+     * 独占收件模式下，@ 等 wake=true 的消息由插件自己送进群会话并回复。
+     * 群历史轮询模式不设置，继续由 dsh-im 原生桥接处理 @。
+     */
+    private onWake?: (msg: InboundMessage) => Promise<void> | void,
   ) {
     this.gate = new BatchGate(buffer);
     this.chances = new ChanceStore(stateDir);
@@ -184,9 +209,9 @@ export class Intake {
   }
 
   /**
-   * 处理入站。返回值直接作为 before_dispatch 的返回：
-   * - `{ handled: true }` 吞掉（零模型调用）
-   * - `undefined` 放行唤醒
+   * 处理入站。
+   * OpenClaw 曾把返回值当作 before_dispatch 的结果：`{ handled: true }` 吞掉，`undefined` 放行唤醒。
+   * DSH 没有这个钩子；调用方忽略返回值。wake=false 只表示插件自己不另开回合。
    */
   async handle(
     event: DispatchEvent,
@@ -219,6 +244,7 @@ export class Intake {
         messageId: msg.messageId,
         groupOpenId: msg.groupOpenId,
         memberOpenId: msg.memberOpenId,
+        ...(msg.memberName ? { memberName: msg.memberName } : {}),
         text: msg.text,
         mentioned: msg.mentioned,
         timestampMs: msg.timestampMs,
@@ -247,6 +273,7 @@ export class Intake {
           const recallRec = buildRecallEventRecord({
             groupOpenId: msg.groupOpenId,
             memberOpenId: msg.memberOpenId,
+            ...(msg.memberName ? { memberName: msg.memberName } : {}),
             packId: pack.id,
             matchedRule: decision.matchedRule,
             timestampMs: Date.now(),
@@ -283,6 +310,7 @@ export class Intake {
             const muteRec = buildMuteEventRecord({
               groupOpenId: msg.groupOpenId,
               memberOpenId: msg.memberOpenId,
+              ...(msg.memberName ? { memberName: msg.memberName } : {}),
               packId: pack.id,
               matchedRule: decision.matchedRule,
               timestampMs: Date.now(),
@@ -298,6 +326,20 @@ export class Intake {
     }
 
     if (proactiveJob) proactiveJob();
+
+    if (decision.wake && this.onWake) {
+      try {
+        void Promise.resolve(this.onWake(msg)).catch((err) => {
+          this.logger.error?.(
+            `qq-group-listener: 唤醒回复失败 group=${msg.groupOpenId}: ${err instanceof Error ? err.message : err}`,
+          );
+        });
+      } catch (err) {
+        this.logger.error?.(
+          `qq-group-listener: 唤醒回复启动失败 group=${msg.groupOpenId}: ${err instanceof Error ? err.message : err}`,
+        );
+      }
+    }
 
     if (decision.matchedRule === "summon") {
       this.fireSummonReply(pack, msg.groupOpenId);
@@ -447,7 +489,8 @@ export class Intake {
     const seen = new Set<string>();
     const askPlan = async (current: string, depth: number): Promise<ReplyPlan> => {
       const text = await this.ask!({ ...request, prompt: current });
-      const plan = parseSessionReply(text, recent);
+      // 主动对话和喊名字判断的提示词都要求输出 JSON 计划；非 JSON 回复不能当成群聊内容。
+      const plan = parseReplyPlan(text, recent);
       const fresh = plan.readMessageIds.filter((id) => !seen.has(id));
       const mayRead = fresh.length > 0 && depth < 2 && (opening.status === "speak" || plan.pass);
       if (!mayRead) return plan;

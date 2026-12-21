@@ -18,9 +18,9 @@ describe("batch triggers", () => {
     const p = normalizeBatchPolicy({
       intervalMinutes: 10,
       promptFile: "x.md",
-      deliveryChannelPrefix: "qqbot:group:",
     });
     expect(p?.triggers?.[0]).toEqual({ type: "interval", everyMinutes: 10 });
+    expect(p?.deliveryChannelPrefix).toBe("");
   });
 
   it("is not ready with zero pending", () => {

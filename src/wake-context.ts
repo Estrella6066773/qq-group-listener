@@ -1,7 +1,9 @@
 /**
- * 唤醒上下文：把插件缓冲里的近期群聊天拼成 prependContext。
- * 联动：before_prompt_build 在放行唤醒时注入；泄流闸只决定「何时」响应，不限制回复内容。
+ * 唤醒上下文：把插件缓冲里的近期群聊天拼成系统提示词片段。
+ * 联动：DSH 适配层通过 ctx.systemPrompt.context 在该群会话组装提示词时注入。
+ * 泄流闸只决定「何时」响应，不限制回复内容。
  * 注意：静默消息不会进入该群的 DSH 会话历史，必须由此旁路补回。
+ * OpenClaw 的 before_prompt_build / prependContext 在 DSH 里不存在，不要按那套钩子改注入点。
  */
 
 import type { BufferRecord } from "./types.js";
@@ -53,12 +55,26 @@ function formatTs(ms: number): string {
   }
 }
 
+/**
+ * 群成员显示标签：有昵称时写成「昵称 (OpenID)」，既让模型知道是谁，
+ * 又能和正文里的 `<@OpenID>` 以及 dsh-im 来源块中的 senderId 对应起来。
+ */
+export function formatMemberLabel(
+  memberName: string | undefined,
+  memberOpenId: string | undefined,
+): string {
+  const name = String(memberName ?? "").trim();
+  const id = String(memberOpenId ?? "").trim();
+  if (name && id) return name === id ? id : `${name} (${id})`;
+  return name || id || "未知成员";
+}
+
 function lineFor(rec: BufferRecord): string {
   const kind = rec.kind ?? "message";
   if (kind === "mute_event" || kind === "recall_event") {
     return `- [${formatTs(rec.timestampMs)}] ${rec.text}`;
   }
-  const who = rec.memberOpenId || "未知成员";
+  const who = formatMemberLabel(rec.memberName, rec.memberOpenId);
   return `- [${formatTs(rec.timestampMs)}] ${who}: ${rec.text}`;
 }
 
@@ -78,6 +94,7 @@ export function formatWakeContext(
   const header =
     "【群近期聊天记录（插件旁路缓冲）】\n" +
     "以下消息在静默期间未进入会话历史；现一并提供给你理解语境。\n" +
+    "每行格式为「[时间] 成员昵称 (成员OpenID): 内容」；正文里的 <@成员OpenID> 表示 @ 该成员。\n" +
     "本插件只控制「何时」唤醒你，不限制你回复的话题或内容范围。\n";
 
   const footer =

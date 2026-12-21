@@ -77,8 +77,9 @@ function escapeRegExp(s: string): string {
 
 /**
  * 判定是否被 @ / 提及机器人。
- * 联动：Intake.toInbound → evaluate(mention 规则)；漏检会导致 wake=false 走 default 静默吞掉。
- * 注意：QQ 入站正文里常见字面量 `(@you)` 或 `<@成员ID>`，未必带 rawEventType / mentions。
+ * 联动：Intake.toInbound → evaluate(mention 规则)；漏检会导致 wake=false 走 default。
+ * 注意：dsh-im 群历史正文保留 `<@成员ID>`；DSH 适配层也会先写入 mentions.is_you。
+ * QQ 入站还可能出现字面量 `(@you)`，未必带 rawEventType。
  */
 export function isMentioned(flags: {
   mentioned?: boolean;
